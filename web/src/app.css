@@ -1,0 +1,13 @@
+html,
+body {
+  margin: 0;
+  height: 100%;
+  background: var(--film-color-background);
+  color: var(--film-color-text);
+}
+
+memre-app {
+  display: block;
+  height: 100vh;
+  height: 100dvh;
+}

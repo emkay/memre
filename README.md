@@ -1,2 +1,73 @@
 # memre
+
 remember what you've been doing
+
+Markdown notes written in your `$EDITOR`, organised with tags and `[[links]]`,
+searchable from the terminal or a local web UI.
+
+## Notes
+
+Notes are plain `*.md` files in a single directory (`~/notes` by default). The
+files are the source of truth; memre's index is rebuilt from them on start.
+
+```markdown
+---
+id: 01M8QVD8WSFN77N35K2KQ8GPRY   # stable identity, added by memre
+tags: [rust, ideas]
+aliases: [old-slug]              # previous names; [[old-slug]] still resolves
+created: 2026-12-01T03:47:08Z
+---
+
+# Graph of notes
+
+Inline #tags work too. Link with [[Other Note]], [[other-note|custom text]]
+or [[other-note#heading]].
+```
+
+- **Filename** is the slug of the title (`Graph of notes` → `graph-of-notes.md`).
+- **Title** is frontmatter `title`, else the first `# heading`, else the slug.
+- **Tags** come from frontmatter and inline `#tags` (not headings or code).
+- **Renaming**: `memre mv <note> <new title>` renames the file, records the old
+  slug in `aliases`, and rewrites `[[links]]` in other notes. Each note's `id`
+  never changes, so the web UI's URLs survive renames.
+- Unknown frontmatter keys are preserved.
+
+## Usage
+
+```sh
+memre new Graph of notes -t rust -t ideas   # create and open in $EDITOR
+memre edit graph                            # by slug, alias, id or best search hit
+memre ls -t ideas
+memre search tf-idf
+memre tags
+memre mv graph-of-notes "Note graph"
+memre serve                                 # http://127.0.0.1:7878
+```
+
+Config lives in `~/.config/memre/config.toml`:
+
+```toml
+notes_dir = "~/notes"
+port = 7878
+```
+
+`MEMRE_DIR` or `--dir` override `notes_dir`.
+
+## Development
+
+```
+crates/memre-core   parsing, index (tantivy), vault, rename
+crates/memre        CLI + dropshot HTTP server + file watcher
+web/                Lit + @mk/film UI, built with Vite
+```
+
+```sh
+cargo nextest run                   # tests
+(cd web && npm install && npm run build)
+cargo run -- serve                  # serves web/dist (embedded in release builds)
+
+# frontend with hot reload, proxying /api to a running `memre serve`:
+(cd web && npm run dev)
+```
+
+`memre openapi` prints the API's OpenAPI document.
