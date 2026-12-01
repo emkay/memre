@@ -299,6 +299,13 @@ export class MemreGraph extends LitElement {
     }
   }
 
+  /** The browser took the pointer (e.g. a touch became a scroll): never a click. */
+  private onPointerCancel = (e: PointerEvent) => {
+    if (this.pointer?.id !== e.pointerId) return
+    this.pointer = null
+    this.sim?.alphaTarget(0)
+  }
+
   private onPointerLeave = () => {
     if (!this.pointer) {
       this.hover = null
@@ -494,7 +501,7 @@ export class MemreGraph extends LitElement {
         @pointerdown=${this.onPointerDown}
         @pointermove=${this.onPointerMove}
         @pointerup=${this.onPointerUp}
-        @pointercancel=${this.onPointerUp}
+        @pointercancel=${this.onPointerCancel}
         @pointerleave=${this.onPointerLeave}
         @keydown=${this.onKeyDown}
       ></canvas>

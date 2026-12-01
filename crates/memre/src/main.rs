@@ -153,7 +153,7 @@ fn main() -> Result<()> {
             let (changes, _) = tokio::sync::broadcast::channel(64);
             watch::spawn(vault.clone(), changes.clone())?;
             tokio::runtime::Runtime::new()?
-                .block_on(server::serve(server::App { vault, changes }, port.unwrap_or(config.port)))?;
+                .block_on(server::serve(server::App::new(vault, changes), port.unwrap_or(config.port)))?;
         }
         Cmd::Openapi => println!("{}", server::openapi_json()?),
     }

@@ -1,8 +1,9 @@
 //! The notes directory and everything derived from it.
 
-use crate::note::{Frontmatter, Note};
+use crate::note::{Frontmatter, MARKDOWN_OPTIONS, Note, split_frontmatter};
 use crate::search::SearchIndex;
 use crate::similarity::{self, Edge, Graph, Params};
+use pulldown_cmark::{Event, LinkType, Parser, Tag};
 use crate::slug::{normalize_tag, slugify};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -133,7 +134,7 @@ impl Vault {
             };
             let duplicate = vault.notes.contains_key(&note.id);
             if assign_ids && (!note.has_stable_id() || duplicate) {
-                set_new_id(&mut note);
+                note.set_id(new_id())?;
                 note.save()?;
             } else if duplicate {
                 eprintln!("memre: {} reuses id {}; skipping", path.display(), note.id);
@@ -187,48 +188,62 @@ impl Vault {
 
     /// Re-read one file after it changed on disk. Returns the note's id.
     pub fn reload_path(&mut self, path: &Path) -> Result<Option<String>> {
+        let id = self.load_path(path)?;
+        self.finish()?;
+        Ok(id)
+    }
+
+    pub fn remove_path(&mut self, path: &Path) -> Result<()> {
+        self.forget_path(path);
+        self.finish()
+    }
+
+    /// Read one file into the vault. The search index and slug map aren't
+    /// updated until [`finish`](Self::finish), so batches stay cheap.
+    fn load_path(&mut self, path: &Path) -> Result<Option<String>> {
         if !path.exists() {
-            self.remove_path(path)?;
+            self.forget_path(path);
             return Ok(None);
         }
-        let note = Note::load(path)?;
-        let id = note.id.clone();
+        let mut note = Note::load(path)?;
+        if let Some(existing) = self.notes.get(&note.id)
+            && existing.path != note.path
+        {
+            if existing.path.exists() {
+                // A copy of another note (`cp a.md b.md`): give it its own id.
+                note.set_id(new_id())?;
+                note.save()?;
+            } else {
+                // Same id at a new path: the file was renamed outside memre.
+                let old = existing.path.clone();
+                self.path_ids.remove(&old);
+            }
+        }
         // The id at this path may have changed (e.g. one was just assigned).
         if let Some(old) = self.path_ids.get(path).cloned()
-            && old != id
+            && old != note.id
         {
             self.notes.remove(&old);
             self.search.remove(&old);
         }
-        if let Some(existing) = self.notes.get(&id)
-            && existing.path != note.path
-            && existing.path.exists()
-        {
-            bail!("{} reuses id {} from {}", path.display(), id, existing.path.display());
-        }
-        // Same id at a new path: the file was renamed outside memre.
-        if let Some(existing) = self.notes.get(&id)
-            && existing.path != note.path
-        {
-            let old = existing.path.clone();
-            self.path_ids.remove(&old);
-        }
+        let id = note.id.clone();
         self.insert(note)?;
-        self.search.commit()?;
-        self.rebuild_slugs();
         Ok(Some(id))
     }
 
-    pub fn remove_path(&mut self, path: &Path) -> Result<()> {
-        if let Some(id) = self.path_ids.remove(path) {
+    fn forget_path(&mut self, path: &Path) {
+        if let Some(id) = self.path_ids.remove(path)
             // Only drop the note if it hasn't since moved elsewhere.
-            if self.notes.get(&id).is_some_and(|n| n.path == path) {
-                self.notes.remove(&id);
-                self.search.remove(&id);
-                self.search.commit()?;
-                self.rebuild_slugs();
-            }
+            && self.notes.get(&id).is_some_and(|n| n.path == path)
+        {
+            self.notes.remove(&id);
+            self.search.remove(&id);
         }
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.search.commit()?;
+        self.rebuild_slugs();
         Ok(())
     }
 
@@ -269,16 +284,14 @@ impl Vault {
 
     pub fn search(&self, query: &str, tags: &[String], limit: usize) -> Result<Vec<SearchHit>> {
         let tags: Vec<String> = tags.iter().map(|t| normalize_tag(t)).collect();
-        // Over-fetch so tag filtering still leaves `limit` results.
-        let hits = self.search.search(query, if tags.is_empty() { limit } else { limit * 10 })?;
-        Ok(hits
+        Ok(self
+            .search
+            .search(query, &tags, limit)?
             .into_iter()
             .filter_map(|h| {
                 let note = self.notes.get(&h.id)?;
-                Self::has_tags(note, &tags)
-                    .then(|| SearchHit { note: self.summary(note), score: h.score, snippet: h.snippet })
+                Some(SearchHit { note: self.summary(note), score: h.score, snippet: h.snippet })
             })
-            .take(limit)
             .collect())
     }
 
@@ -383,10 +396,16 @@ impl Vault {
         GraphView { nodes, edges }
     }
 
-    fn unused_path(&self, base_slug: &str) -> (String, PathBuf) {
+    /// A slug no file uses and no other note answers to as an alias (taking
+    /// an alias would steal that note's `[[links]]`). `owner` may keep its own.
+    fn unused_path(&self, base_slug: &str, owner: Option<&str>) -> (String, PathBuf) {
+        let taken = |slug: &str| {
+            self.root.join(format!("{slug}.md")).exists()
+                || self.slugs.get(slug).is_some_and(|id| Some(id.as_str()) != owner)
+        };
         let mut slug = base_slug.to_string();
         let mut n = 2;
-        while self.root.join(format!("{slug}.md")).exists() {
+        while taken(&slug) {
             slug = format!("{base_slug}-{n}");
             n += 1;
         }
@@ -396,7 +415,7 @@ impl Vault {
 
     /// Create `<slug>.md` with frontmatter and an `# Title` heading.
     pub fn create(&mut self, title: &str, tags: &[String]) -> Result<&Note> {
-        let (_, path) = self.unused_path(&slugify(title));
+        let (_, path) = self.unused_path(&slugify(title), None);
         let frontmatter = Frontmatter {
             id: Some(new_id()),
             tags: tags.iter().map(|t| normalize_tag(t)).filter(|t| !t.is_empty()).collect(),
@@ -413,7 +432,7 @@ impl Vault {
     pub fn ensure_id(&mut self, path: &Path) -> Result<Option<String>> {
         let mut note = Note::load(path)?;
         if !note.has_stable_id() {
-            set_new_id(&mut note);
+            note.set_id(new_id())?;
             note.save()?;
         }
         self.reload_path(path)
@@ -431,60 +450,72 @@ impl Vault {
         let old_path = note.path.clone();
         let target = slugify(new_title);
         let (new_slug, new_path) =
-            if target == old_slug { (old_slug.clone(), old_path.clone()) } else { self.unused_path(&target) };
+            if target == old_slug { (old_slug.clone(), old_path.clone()) } else { self.unused_path(&target, Some(id)) };
 
-        note.frontmatter.title = Some(new_title.to_string());
-        if new_slug != old_slug && !note.frontmatter.aliases.contains(&old_slug) {
-            note.frontmatter.aliases.push(old_slug.clone());
+        note.set_title(new_title)?;
+        let mut aliases = note.frontmatter.aliases.clone();
+        if new_slug != old_slug && !aliases.contains(&old_slug) {
+            aliases.push(old_slug.clone());
         }
-        note.frontmatter.aliases.retain(|a| a != &new_slug);
+        aliases.retain(|a| a != &new_slug);
+        if aliases != note.frontmatter.aliases {
+            note.set_aliases(aliases)?;
+        }
         note.path = new_path.clone();
         note.save()?;
         if new_path != old_path {
             std::fs::remove_file(&old_path)?;
         }
 
-        // Every slug that pointed at this note now points at the new one.
-        let mut old_slugs: Vec<String> = note.frontmatter.aliases.clone();
-        old_slugs.push(old_slug.clone());
         let mut rewritten = Vec::new();
         if new_slug != old_slug {
             let others: Vec<PathBuf> =
                 self.notes.values().filter(|n| n.id != id).map(|n| n.path.clone()).collect();
             for path in others {
                 let text = std::fs::read_to_string(&path)?;
-                let updated = WIKILINK.replace_all(&text, |c: &regex::Captures| {
-                    if slugify(&c[1]) == old_slug {
-                        let frag = c.get(2).map_or("", |m| m.as_str());
-                        // Keep the visible text the reader saw before the rename.
-                        let label = c.get(3).map_or_else(|| format!("|{}", c[1].trim()), |m| m.as_str().to_string());
-                        format!("[[{new_slug}{frag}{label}]]")
-                    } else {
-                        c[0].to_string()
-                    }
-                });
-                if updated != text {
-                    std::fs::write(&path, updated.as_ref())?;
+                if let Some(updated) = rewrite_links(&text, &old_slug, &new_slug) {
+                    std::fs::write(&path, updated)?;
                     rewritten.push(path.file_stem().unwrap().to_string_lossy().into_owned());
-                    self.reload_path(&path)?;
+                    self.load_path(&path)?;
                 }
             }
         }
-        self.remove_path(&old_path)?;
-        self.reload_path(&new_path)?;
+        self.forget_path(&old_path);
+        self.load_path(&new_path)?;
+        self.finish()?;
         Ok(RenameReport { old_slug, new_slug, new_path, rewritten })
     }
+}
+
+/// Point `[[old-slug…]]` links in a note at `new_slug`, keeping fragments and
+/// the visible text. Uses the markdown parser's own link positions, so code
+/// spans and blocks are left alone. `None` when nothing changed.
+fn rewrite_links(text: &str, old_slug: &str, new_slug: &str) -> Option<String> {
+    let (_, body) = split_frontmatter(text);
+    let offset = text.len() - body.len();
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut last = 0;
+    for (event, range) in Parser::new_ext(body, MARKDOWN_OPTIONS).into_offset_iter() {
+        let Event::Start(Tag::Link { link_type: LinkType::WikiLink { .. }, dest_url, .. }) = event else { continue };
+        if slugify(dest_url.split('#').next().unwrap_or("")) != old_slug {
+            continue;
+        }
+        let (start, end) = (offset + range.start, offset + range.end);
+        let Some(c) = WIKILINK.captures(&text[start..end]) else { continue };
+        let frag = c.get(2).map_or("", |m| m.as_str());
+        // Keep the visible text the reader saw before the rename.
+        let label = c.get(3).map_or_else(|| format!("|{}", c[1].trim()), |m| m.as_str().to_string());
+        out.push_str(&text[last..start]);
+        out.push_str(&format!("[[{new_slug}{frag}{label}]]"));
+        last = end;
+    }
+    (last > 0).then(|| out + &text[last..])
 }
 
 fn new_id() -> String {
     ulid::Ulid::generate().to_string()
 }
 
-fn set_new_id(note: &mut Note) {
-    let id = new_id();
-    note.frontmatter.id = Some(id.clone());
-    note.id = id;
-}
 
 #[cfg(test)]
 mod tests {
@@ -548,6 +579,71 @@ mod tests {
         assert_eq!(note.frontmatter.aliases, vec!["old-name"]);
         assert_eq!(vault.resolve("old-name").unwrap().id, target);
         assert_eq!(vault.backlinks(&target).len(), 1);
+    }
+
+    #[test]
+    fn rename_leaves_code_alone_and_keeps_frontmatter() {
+        let dir = temp_dir("rename-code");
+        std::fs::write(dir.join("old.md"), "---\n# keep me\nzeta: 1\n---\n# Old\n").unwrap();
+        std::fs::write(
+            dir.join("doc.md"),
+            "Link [[old]] here.\n\nInline `[[old]]` code.\n\n```\n[[old]]\n```\n",
+        )
+        .unwrap();
+        let mut vault = Vault::open(&dir, true).unwrap();
+        let id = vault.resolve("old").unwrap().id.clone();
+        vault.rename(&id, "New").unwrap();
+        let doc = std::fs::read_to_string(dir.join("doc.md")).unwrap();
+        assert!(doc.contains("Link [[new|old]] here."), "{doc}");
+        assert!(doc.contains("Inline `[[old]]` code.") && doc.contains("```\n[[old]]\n```"), "{doc}");
+        let renamed = std::fs::read_to_string(dir.join("new.md")).unwrap();
+        assert!(renamed.contains("# keep me\nzeta: 1\n"), "{renamed}");
+    }
+
+    #[test]
+    fn rename_does_not_steal_another_notes_alias() {
+        let dir = temp_dir("rename-alias");
+        let mut vault = Vault::open(&dir, true).unwrap();
+        let x = vault.create("Foo", &[]).unwrap().id.clone();
+        vault.rename(&x, "Renamed").unwrap(); // X keeps alias "foo"
+        let linker = vault.create("Linker", &[]).unwrap().path.clone();
+        std::fs::write(&linker, std::fs::read_to_string(&linker).unwrap() + "[[foo]]\n").unwrap();
+        vault.reload_path(&linker).unwrap();
+
+        let bar = vault.create("Bar", &[]).unwrap().id.clone();
+        let r = vault.rename(&bar, "Foo").unwrap();
+        assert_eq!(r.new_slug, "foo-2");
+        assert_eq!(vault.resolve("foo").unwrap().id, x);
+        // Creating a note with that title doesn't take it either.
+        assert_eq!(vault.create("Foo", &[]).unwrap().slug, "foo-3");
+    }
+
+    #[test]
+    fn copied_note_gets_its_own_id() {
+        let dir = temp_dir("copy");
+        let mut vault = Vault::open(&dir, true).unwrap();
+        let a = vault.create("A", &[]).unwrap().clone();
+        let copy = dir.join("a-copy.md");
+        std::fs::copy(&a.path, &copy).unwrap();
+        let new_id = vault.reload_path(&copy).unwrap().unwrap();
+        assert_ne!(new_id, a.id);
+        assert_eq!(vault.len(), 2);
+        assert_eq!(vault.get(&a.id).unwrap().path, a.path);
+        assert!(std::fs::read_to_string(&copy).unwrap().contains(&format!("id: {new_id}")));
+    }
+
+    #[test]
+    fn tag_filter_finds_low_ranked_matches() {
+        let dir = temp_dir("tagsearch");
+        for i in 0..30 {
+            std::fs::write(dir.join(format!("n{i}.md")), "# Rust rust\n\nrust rust rust rust\n").unwrap();
+        }
+        std::fs::write(dir.join("tagged.md"), "---\ntags: [ideas]\n---\nsome long text that mentions rust only once among many other words\n").unwrap();
+        let vault = Vault::open(&dir, true).unwrap();
+        let hits = vault.search("rust", &["ideas".into()], 2).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].note.slug, "tagged");
+        assert!(vault.search("rust", &[], 0).unwrap().is_empty());
     }
 
     #[test]

@@ -4,7 +4,8 @@ use chrono::{DateTime, Utc};
 use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
+use serde_yaml_ng::Value;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -13,34 +14,70 @@ use std::sync::LazyLock;
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Frontmatter {
     /// Stable identity: survives renames, used in URLs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "opt_scalar", skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "opt_scalar", skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, deserialize_with = "string_or_list", skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// Previous slugs. `[[old-slug]]` still resolves to this note.
     #[serde(default, deserialize_with = "string_or_list", skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "opt_scalar", skip_serializing_if = "Option::is_none")]
     pub created: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_yaml_ng::Value>,
 }
 
-/// Accept `tags: [a, b]`, `tags: a, b` or `tags: a`.
-fn string_or_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OneOrMany {
-        One(String),
-        Many(Vec<String>),
-        Null(()),
+/// A YAML scalar as text, so `title: 1984` or `tags: [2024]` don't make the
+/// whole note unreadable.
+fn scalar_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Tagged(t) => scalar_string(&t.value),
+        _ => None,
     }
-    Ok(match OneOrMany::deserialize(d)? {
-        OneOrMany::One(s) => s.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
-        OneOrMany::Many(v) => v,
-        OneOrMany::Null(()) => vec![],
+}
+
+fn opt_scalar<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(scalar_string(&Value::deserialize(d)?))
+}
+
+/// Accept `tags: [a, b]`, `tags: a, b` or `tags: a`, with any scalar values.
+fn string_or_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Sequence(items) => items.iter().filter_map(scalar_string).collect(),
+        Value::String(s) => s.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
+        other => scalar_string(&other).into_iter().collect(),
+    })
+}
+
+/// Replace (or with `None`, remove) one top-level key in YAML text, leaving
+/// every other line, comment and the key order exactly as written. A new key
+/// goes first when `prepend`, else last.
+fn set_yaml_key(yaml: &str, key: &str, value: Option<&Value>, prepend: bool) -> Result<String> {
+    let is_key_line = |l: &str| l.strip_prefix(key).is_some_and(|rest| rest.trim_start_matches([' ', '\t']).starts_with(':'));
+    // Lines belonging to a key's value: indented, or a block list at column 0.
+    let is_continuation = |l: &str| l.starts_with([' ', '\t']) || l.starts_with("- ") || l.trim_end() == "-";
+    let rendered = match value {
+        Some(v) => {
+            let mut map = serde_yaml_ng::Mapping::new();
+            map.insert(Value::String(key.to_string()), v.clone());
+            serde_yaml_ng::to_string(&map)?
+        }
+        None => String::new(),
+    };
+    let lines: Vec<&str> = yaml.split_inclusive('\n').collect();
+    Ok(match lines.iter().position(|l| is_key_line(l)) {
+        Some(start) => {
+            let end = start + 1 + lines[start + 1..].iter().take_while(|l| is_continuation(l)).count();
+            format!("{}{rendered}{}", lines[..start].concat(), lines[end..].concat())
+        }
+        None if prepend => format!("{rendered}{yaml}"),
+        None if yaml.is_empty() || yaml.ends_with('\n') => format!("{yaml}{rendered}"),
+        None => format!("{yaml}\n{rendered}"),
     })
 }
 
@@ -58,6 +95,9 @@ pub struct Note {
     /// Slugified targets of `[[wikilinks]]`, in order of first appearance.
     pub links: Vec<String>,
     pub frontmatter: Frontmatter,
+    /// The frontmatter as written (without `---` lines). Edits are spliced
+    /// into this text so comments and formatting survive.
+    raw_frontmatter: String,
     /// Markdown after the frontmatter, byte-for-byte.
     pub body: String,
     /// Body text with markup stripped, for indexing.
@@ -71,8 +111,28 @@ pub const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_FOOTNOTES)
     .union(Options::ENABLE_WIKILINKS);
 
-static INLINE_TAG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:^|[\s(])#([A-Za-z][\w/-]*)").unwrap());
+static INLINE_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#([A-Za-z][\w/-]*)").unwrap());
+
+/// `#fff`, `#c0ffee`, `#a1b2c3ff`: colours in prose, not tags. Hex-only words
+/// without digits (`#add`, `#cafe`) are still tags, except repeated letters.
+fn looks_like_hex_colour(tag: &str) -> bool {
+    matches!(tag.len(), 3 | 4 | 6 | 8)
+        && tag.chars().all(|c| c.is_ascii_hexdigit())
+        && (tag.chars().any(|c| c.is_ascii_digit()) || tag.chars().collect::<HashSet<_>>().len() == 1)
+}
+
+/// What a sanitised note may contain: ammonia's defaults (no scripts, event
+/// handlers or `javascript:` URLs) plus task-list checkboxes.
+static SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
+    let mut b = ammonia::Builder::default();
+    b.add_tags(["input"])
+        .add_tag_attributes("input", ["type", "checked", "disabled"])
+        .attribute_filter(|element, attribute, value| match (element, attribute) {
+            ("input", "type") if value != "checkbox" => None,
+            _ => Some(value.into()),
+        });
+    b
+});
 
 /// Split `---\n yaml \n---\n body` into its parts. No frontmatter → empty yaml.
 pub fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
@@ -102,6 +162,7 @@ impl Note {
 
     pub fn parse(path: &Path, text: &str, modified: DateTime<Utc>) -> Result<Note> {
         let (yaml, body) = split_frontmatter(text);
+        let raw_frontmatter = yaml.unwrap_or("").to_string();
         let frontmatter: Frontmatter = match yaml {
             Some(y) if !y.trim().is_empty() => serde_yaml_ng::from_str(y)
                 .with_context(|| format!("invalid frontmatter in {}", path.display()))?,
@@ -125,7 +186,7 @@ impl Note {
         let mut first_h1: Option<String> = None;
         let mut in_h1 = false;
         let mut in_code_block = false;
-        for event in Parser::new_ext(body, MARKDOWN_OPTIONS) {
+        for (event, range) in Parser::new_ext(body, MARKDOWN_OPTIONS).into_offset_iter() {
             match event {
                 Event::Start(Tag::Heading { level: pulldown_cmark::HeadingLevel::H1, .. })
                     if first_h1.is_none() =>
@@ -150,7 +211,20 @@ impl Note {
                     }
                     if !in_code_block && matches!(event, Event::Text(_)) {
                         for cap in INLINE_TAG.captures_iter(t) {
-                            push_tag(&cap[1]);
+                            let at = cap.get(0).unwrap().start();
+                            // Judge the character before `#` in the source, so
+                            // `\#x`, `**b**#x` and `&amp;#x` aren't tags.
+                            let src = &body[range.clone()];
+                            let before = if src == t.as_ref() {
+                                body[..range.start + at].chars().last()
+                            } else if at == 0 && src.starts_with('#') {
+                                body[..range.start].chars().last()
+                            } else {
+                                t[..at].chars().last()
+                            };
+                            if before.is_none_or(|c| c.is_whitespace() || c == '(') && !looks_like_hex_colour(&cap[1]) {
+                                push_tag(&cap[1]);
+                            }
                         }
                     }
                     plain_text.push_str(t);
@@ -185,6 +259,7 @@ impl Note {
             tags,
             links,
             frontmatter,
+            raw_frontmatter,
             body: body.to_string(),
             plain_text,
             modified,
@@ -195,21 +270,46 @@ impl Note {
         self.frontmatter.id.is_some()
     }
 
-    /// The whole file: frontmatter followed by the untouched body.
-    pub fn to_file_string(&self) -> Result<String> {
-        let yaml = serde_yaml_ng::to_string(&self.frontmatter)?;
-        Ok(format!("---\n{yaml}---\n{}", self.body))
+    pub fn set_id(&mut self, id: String) -> Result<()> {
+        self.raw_frontmatter = set_yaml_key(&self.raw_frontmatter, "id", Some(&Value::String(id.clone())), true)?;
+        self.frontmatter.id = Some(id.clone());
+        self.id = id;
+        Ok(())
+    }
+
+    pub fn set_title(&mut self, title: &str) -> Result<()> {
+        self.raw_frontmatter = set_yaml_key(&self.raw_frontmatter, "title", Some(&Value::String(title.into())), false)?;
+        self.frontmatter.title = Some(title.to_string());
+        self.title = title.to_string();
+        Ok(())
+    }
+
+    pub fn set_aliases(&mut self, aliases: Vec<String>) -> Result<()> {
+        let value = (!aliases.is_empty()).then(|| Value::Sequence(aliases.iter().cloned().map(Value::String).collect()));
+        self.raw_frontmatter = set_yaml_key(&self.raw_frontmatter, "aliases", value.as_ref(), false)?;
+        self.frontmatter.aliases = aliases;
+        Ok(())
+    }
+
+    /// The whole file: frontmatter as written (plus any edits) and the
+    /// untouched body.
+    pub fn to_file_string(&self) -> String {
+        let yaml = &self.raw_frontmatter;
+        let newline = if yaml.is_empty() || yaml.ends_with('\n') { "" } else { "\n" };
+        format!("---\n{yaml}{newline}---\n{}", self.body)
     }
 
     pub fn save(&self) -> Result<()> {
         let tmp = self.path.with_extension("md.memre-tmp");
-        std::fs::write(&tmp, self.to_file_string()?)?;
+        std::fs::write(&tmp, self.to_file_string())?;
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
 
-    /// Render the body to HTML. `resolve` maps a wikilink slug to the target
-    /// note's id; resolved links become `#/note/<id>`, the rest `#/missing/<slug>`.
+    /// Render the body to sanitised HTML. `resolve` maps a wikilink slug to the
+    /// target note's id; resolved links become `#/note/<id>`, the rest
+    /// `#/missing/<slug>`. Raw HTML, event handlers and `javascript:` URLs in
+    /// the note are stripped, since note files can come from anywhere.
     pub fn render_html(&self, resolve: impl Fn(&str) -> Option<String>) -> String {
         let events = Parser::new_ext(&self.body, MARKDOWN_OPTIONS).map(|event| match event {
             Event::Start(Tag::Link { link_type: link_type @ LinkType::WikiLink { .. }, dest_url, title, id }) => {
@@ -224,7 +324,7 @@ impl Note {
         });
         let mut html = String::new();
         pulldown_cmark::html::push_html(&mut html, events);
-        html
+        SANITIZER.clean(&html).to_string()
     }
 }
 
@@ -271,9 +371,72 @@ mod tests {
     fn roundtrip_preserves_body() {
         let text = "---\nid: X\ncolor: blue\n---\n\n# T\n\nbody  \n";
         let n = parse(text);
-        let out = n.to_file_string().unwrap();
+        let out = n.to_file_string();
         assert!(out.ends_with("---\n\n# T\n\nbody  \n"));
         assert!(out.contains("color: blue"));
+    }
+
+    #[test]
+    fn scalar_frontmatter_values() {
+        let n = parse("---\ntitle: 1984\ntags: [2024, travel, true]\naliases: 7\n---\nbody\n");
+        assert_eq!(n.title, "1984");
+        assert_eq!(n.tags, vec!["2024", "travel", "true"]);
+        assert_eq!(n.frontmatter.aliases, vec!["7"]);
+        let n = parse("---\ntags: 2024\n---\n");
+        assert_eq!(n.tags, vec!["2024"]);
+    }
+
+    #[test]
+    fn edits_keep_comments_order_and_formatting() {
+        let text = "---\n# reading list\nzeta: 1\naliases:\n- a\n- b\nalpha:   'quoted'\n---\nbody\n";
+        let mut n = parse(text);
+        n.set_id("X1".into()).unwrap();
+        n.set_aliases(vec!["a".into(), "b".into(), "c".into()]).unwrap();
+        n.set_title("New").unwrap();
+        assert_eq!(
+            n.to_file_string(),
+            "---\nid: X1\n# reading list\nzeta: 1\naliases:\n- a\n- b\n- c\nalpha:   'quoted'\ntitle: New\n---\nbody\n"
+        );
+        // Prefix of another key isn't mistaken for it.
+        let mut n = parse("---\nidea: yes\n---\n");
+        n.set_id("X2".into()).unwrap();
+        assert_eq!(n.to_file_string(), "---\nid: X2\nidea: yes\n---\n");
+        // No frontmatter at all.
+        let mut n = parse("# T\n");
+        n.set_id("X3".into()).unwrap();
+        assert_eq!(n.to_file_string(), "---\nid: X3\n---\n# T\n");
+        let reparsed = parse(&n.to_file_string());
+        assert_eq!(reparsed.id, "X3");
+        // Removing a key, and ambiguous strings stay strings.
+        let mut n = parse("---\naliases:\n- a\nkeep: 1\n---\n");
+        n.set_aliases(vec![]).unwrap();
+        n.set_title("1984").unwrap();
+        let out = n.to_file_string();
+        assert!(out.starts_with("---\nkeep: 1\ntitle: '1984'\n---"), "{out}");
+    }
+
+    #[test]
+    fn inline_tags_need_a_real_boundary() {
+        let n = parse("use \\#escaped and **b**#glued and &amp;#entity and x#mid but #real (#paren)\n\n#start of block");
+        assert_eq!(n.tags, vec!["real", "paren", "start"]);
+    }
+
+    #[test]
+    fn hex_colours_are_not_tags() {
+        let n = parse("colours #fff #c0ffee #a1b2c3ff and #eee but #add #cafe #bad are tags");
+        assert_eq!(n.tags, vec!["add", "cafe", "bad"]);
+    }
+
+    #[test]
+    fn rendering_strips_scripts() {
+        let n = parse("hi <img src=x onerror=\"alert(1)\"> <script>alert(2)</script> [x](javascript:alert(3)) <a href=\"https://ok.example\">ok</a>\n\n- [x] done\n\n<input type=\"text\" value=\"no\">\n");
+        let html = n.render_html(|_| None);
+        for bad in ["onerror", "<script", "alert(2)", "javascript:", "type=\"text\""] {
+            assert!(!html.contains(bad), "{bad} in {html}");
+        }
+        assert!(html.contains("<img src=\"x\">"), "{html}");
+        assert!(html.contains("href=\"https://ok.example\""), "{html}");
+        assert!(html.contains("type=\"checkbox\""), "{html}");
     }
 
     #[test]

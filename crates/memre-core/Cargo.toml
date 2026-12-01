@@ -18,3 +18,4 @@ toml = "1"
 dirs = "7"
 regex = "1"
 chrono = { version = "0.4", features = ["serde"] }
+ammonia = "4"
