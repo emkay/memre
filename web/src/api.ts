@@ -20,6 +20,22 @@ export interface LinkRef {
   note: NoteSummary | null
 }
 
+/** Why two notes are connected. Scores are 0..1. */
+export interface Connection {
+  score: number
+  /** TF-IDF cosine similarity of the text. */
+  text: number
+  /** Weighted overlap of tags (rare tags count for more). */
+  tags: number
+  /** Either note [[links]] to the other. */
+  linked: boolean
+  shared_tags: string[]
+}
+
+export interface Similar extends Connection {
+  note: NoteSummary
+}
+
 export interface NoteDetail {
   note: NoteSummary
   aliases: string[]
@@ -27,6 +43,21 @@ export interface NoteDetail {
   markdown: string
   links: LinkRef[]
   backlinks: NoteSummary[]
+  similar: Similar[]
+}
+
+export interface Edge extends Connection {
+  source: string
+  target: string
+}
+
+export interface GraphNode extends NoteSummary {
+  degree: number
+}
+
+export interface GraphView {
+  nodes: GraphNode[]
+  edges: Edge[]
 }
 
 export interface TagCount {
@@ -52,6 +83,12 @@ export function listNotes(q: string, tags: string[], signal?: AbortSignal): Prom
 
 export function getNote(key: string, signal?: AbortSignal): Promise<NoteDetail> {
   return get(`/api/notes/${encodeURIComponent(key)}`, signal)
+}
+
+export function getGraph(tags: string[], signal?: AbortSignal): Promise<GraphView> {
+  const params = new URLSearchParams()
+  if (tags.length) params.set('tags', tags.join(','))
+  return get(`/api/graph?${params}`, signal)
 }
 
 export function listTags(): Promise<TagCount[]> {

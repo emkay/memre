@@ -32,6 +32,20 @@ or [[other-note#heading]].
   never changes, so the web UI's URLs survive renames.
 - Unknown frontmatter keys are preserved.
 
+## The graph
+
+Every note is a node; edges connect similar notes. An edge's score (0–1) blends
+
+- **text** — TF-IDF cosine similarity (the title counts double),
+- **tags** — overlap weighted so that sharing a rare tag counts for more than
+  sharing a common one (ignored when neither note has tags),
+- **links** — a bonus when either note `[[links]]` to the other.
+
+Each note keeps its strongest 8 edges scoring at least 0.15, plus all explicit
+links. Each note page lists its similar notes and why; the Graph view shows the
+whole thing (filtered by the selected tags), and `memre similar <note>` prints
+the score breakdown in the terminal.
+
 ## Usage
 
 ```sh
@@ -40,6 +54,7 @@ memre edit graph                            # by slug, alias, id or best search 
 memre ls -t ideas
 memre search tf-idf
 memre tags
+memre similar sourdough                     # neighbours with score breakdown
 memre mv graph-of-notes "Note graph"
 memre serve                                 # http://127.0.0.1:7878
 ```
@@ -56,9 +71,9 @@ port = 7878
 ## Development
 
 ```
-crates/memre-core   parsing, index (tantivy), vault, rename
+crates/memre-core   parsing, index (tantivy), similarity graph, vault, rename
 crates/memre        CLI + dropshot HTTP server + file watcher
-web/                Lit + @mk/film UI, built with Vite
+web/                Lit + @mk/film UI (graph: d3-force on canvas), built with Vite
 ```
 
 ```sh

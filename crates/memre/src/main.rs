@@ -45,6 +45,8 @@ enum Cmd {
         #[arg(short, long = "tag")]
         tags: Vec<String>,
     },
+    /// Show the notes most similar to a note, with how each score was made.
+    Similar { note: Vec<String> },
     /// List tags with how many notes use each.
     Tags,
     /// Retitle a note: renames the file, keeps the old slug as an alias and
@@ -62,6 +64,11 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
+    // Exit quietly when piped into `head` and friends instead of panicking.
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     let mut config = Config::load()?;
     if let Some(dir) = cli.dir {
@@ -86,7 +93,8 @@ fn main() -> Result<()> {
         Cmd::Edit { query } => {
             let query = query.join(" ");
             let mut vault = Vault::open(&dir, true)?;
-            let path = find(&vault, &query)?;
+            let id = find(&vault, &query)?;
+            let path = vault.get(&id).context("note vanished")?.path.clone();
             edit(&mut vault, &path)?;
         }
         Cmd::Ls { tags } => {
@@ -99,6 +107,23 @@ fn main() -> Result<()> {
             let vault = Vault::open(&dir, false)?;
             for hit in vault.search(&query.join(" "), &tags, 20)? {
                 print_summary(&hit.note);
+            }
+        }
+        Cmd::Similar { note } => {
+            let note = note.join(" ");
+            let vault = Vault::open(&dir, false)?;
+            let id = find(&vault, &note)?;
+            println!("{:>5}  {:>4}  {:>4}  {:<4}  note", "score", "text", "tags", "link");
+            for s in vault.similar(&id) {
+                println!(
+                    "{:>5.2}  {:>4.2}  {:>4.2}  {:<4}  {}{}",
+                    s.score,
+                    s.text,
+                    s.tags,
+                    if s.linked { "yes" } else { "" },
+                    s.note.title,
+                    if s.shared_tags.is_empty() { String::new() } else { format!("  (#{})", s.shared_tags.join(" #")) },
+                );
             }
         }
         Cmd::Tags => {
@@ -140,13 +165,14 @@ fn print_summary(n: &memre_core::NoteSummary) {
     println!("{:<32} {:<40} {}", n.slug, n.title, tags);
 }
 
-fn find(vault: &Vault, query: &str) -> Result<PathBuf> {
+/// A note's id by slug, alias, id or title, falling back to the best search hit.
+fn find(vault: &Vault, query: &str) -> Result<String> {
     if let Some(n) = vault.resolve(query) {
-        return Ok(n.path.clone());
+        return Ok(n.id.clone());
     }
     let hits = vault.search(query, &[], 1)?;
     let hit = hits.first().with_context(|| format!("no note matches {query:?}"))?;
-    Ok(PathBuf::from(&hit.note.path))
+    Ok(hit.note.id.clone())
 }
 
 /// Run `$VISUAL`/`$EDITOR` on `path`, then make sure the note has an id.

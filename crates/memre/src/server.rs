@@ -5,7 +5,7 @@ use dropshot::{
     Query, RequestContext, ServerBuilder, endpoint,
 };
 use http::{Response, StatusCode, header};
-use memre_core::vault::NoteDetail;
+use memre_core::vault::{GraphView, NoteDetail};
 use memre_core::{NoteSummary, TagCount, Vault};
 use rust_embed::RustEmbed;
 use schemars::JsonSchema;
@@ -30,6 +30,7 @@ pub fn api() -> ApiDescription<App> {
     api.register(list_notes).unwrap();
     api.register(get_note).unwrap();
     api.register(list_tags).unwrap();
+    api.register(get_graph).unwrap();
     api.register(events).unwrap();
     api.register(index).unwrap();
     api.register(asset).unwrap();
@@ -59,6 +60,10 @@ fn internal(e: impl std::fmt::Display) -> HttpError {
     HttpError::for_internal_error(e.to_string())
 }
 
+fn split_tags(tags: Option<&str>) -> Vec<String> {
+    tags.unwrap_or("").split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect()
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct ListParams {
     /// Full-text query. Empty or absent lists notes newest first.
@@ -83,15 +88,7 @@ async fn list_notes(
     params: Query<ListParams>,
 ) -> Result<HttpResponseOk<Vec<ListedNote>>, HttpError> {
     let p = params.into_inner();
-    let tags: Vec<String> = p
-        .tags
-        .as_deref()
-        .unwrap_or("")
-        .split(',')
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(String::from)
-        .collect();
+    let tags = split_tags(p.tags.as_deref());
     let limit = p.limit.unwrap_or(200).min(1000);
     let vault = rqctx.context().vault.read().unwrap();
     let out = match p.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
@@ -131,6 +128,18 @@ async fn get_note(rqctx: RequestContext<App>, path: Path<NoteKey>) -> Result<Htt
 #[endpoint { method = GET, path = "/api/tags" }]
 async fn list_tags(rqctx: RequestContext<App>) -> Result<HttpResponseOk<Vec<TagCount>>, HttpError> {
     Ok(HttpResponseOk(rqctx.context().vault.read().unwrap().tags()))
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct GraphParams {
+    /// Comma-separated tags; only notes with all of them are included.
+    tags: Option<String>,
+}
+
+#[endpoint { method = GET, path = "/api/graph" }]
+async fn get_graph(rqctx: RequestContext<App>, params: Query<GraphParams>) -> Result<HttpResponseOk<GraphView>, HttpError> {
+    let tags = split_tags(params.into_inner().tags.as_deref());
+    Ok(HttpResponseOk(rqctx.context().vault.read().unwrap().graph_view(&tags)))
 }
 
 /// Server-sent events: one `change` event whenever notes change on disk.

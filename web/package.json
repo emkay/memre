@@ -10,9 +10,11 @@
   },
   "dependencies": {
     "@mk/film": "^1.5.1",
+    "d3-force": "^3.0.1",
     "lit": "^3.3.3"
   },
   "devDependencies": {
+    "@types/d3-force": "^3.0.10",
     "typescript": "^7.0.2",
     "vite": "^8.4.0"
   }

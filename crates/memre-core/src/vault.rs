@@ -2,6 +2,7 @@
 
 use crate::note::{Frontmatter, Note};
 use crate::search::SearchIndex;
+use crate::similarity::{self, Edge, Graph, Params};
 use crate::slug::{normalize_tag, slugify};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -10,7 +11,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct NoteSummary {
@@ -43,6 +44,30 @@ pub struct LinkRef {
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct Similar {
+    pub note: NoteSummary,
+    pub score: f32,
+    pub text: f32,
+    pub tags: f32,
+    pub linked: bool,
+    pub shared_tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GraphNode {
+    #[serde(flatten)]
+    pub note: NoteSummary,
+    /// Number of edges in the full graph.
+    pub degree: usize,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct GraphView {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<Edge>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct NoteDetail {
     pub note: NoteSummary,
     pub aliases: Vec<String>,
@@ -50,6 +75,8 @@ pub struct NoteDetail {
     pub markdown: String,
     pub links: Vec<LinkRef>,
     pub backlinks: Vec<NoteSummary>,
+    /// Neighbours in the similarity graph, strongest first.
+    pub similar: Vec<Similar>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -68,6 +95,9 @@ pub struct Vault {
     /// slug or alias → id. Real slugs win over aliases.
     slugs: HashMap<String, String>,
     search: SearchIndex,
+    params: Params,
+    /// Rebuilt on first use after any change.
+    graph: Mutex<Option<Arc<Graph>>>,
 }
 
 static WIKILINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[([^\]|#]+)(#[^\]|]*)?(\|[^\]]*)?\]\]").unwrap());
@@ -85,6 +115,8 @@ impl Vault {
             path_ids: HashMap::new(),
             slugs: HashMap::new(),
             search: SearchIndex::new()?,
+            params: Params::default(),
+            graph: Mutex::new(None),
         };
         let mut paths: Vec<PathBuf> = std::fs::read_dir(&vault.root)?
             .filter_map(|e| e.ok().map(|e| e.path()))
@@ -141,6 +173,7 @@ impl Vault {
     }
 
     fn rebuild_slugs(&mut self) {
+        *self.graph.get_mut().unwrap() = None;
         self.slugs.clear();
         for note in self.notes.values() {
             for alias in &note.frontmatter.aliases {
@@ -290,7 +323,64 @@ impl Vault {
                 })
                 .collect(),
             backlinks: self.backlinks(id),
+            similar: self.similar(id),
         })
+    }
+
+    pub fn set_params(&mut self, params: Params) {
+        self.params = params;
+        *self.graph.get_mut().unwrap() = None;
+    }
+
+    /// The similarity graph over every note.
+    pub fn graph(&self) -> Arc<Graph> {
+        let mut cached = self.graph.lock().unwrap();
+        cached
+            .get_or_insert_with(|| {
+                let mut notes: Vec<&Note> = self.notes.values().collect();
+                notes.sort_by(|a, b| a.id.cmp(&b.id));
+                Arc::new(similarity::build(&notes, |slug| self.slugs.get(slug).cloned(), self.params))
+            })
+            .clone()
+    }
+
+    pub fn similar(&self, id: &str) -> Vec<Similar> {
+        let graph = self.graph();
+        graph
+            .neighbors(id)
+            .filter_map(|e| {
+                let other = if e.source == id { &e.target } else { &e.source };
+                Some(Similar {
+                    note: self.summary(self.notes.get(other)?),
+                    score: e.score,
+                    text: e.text,
+                    tags: e.tags,
+                    linked: e.linked,
+                    shared_tags: e.shared_tags.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// The graph restricted to notes carrying every tag in `tags`.
+    pub fn graph_view(&self, tags: &[String]) -> GraphView {
+        let graph = self.graph();
+        let tags: Vec<String> = tags.iter().map(|t| normalize_tag(t)).collect();
+        let mut nodes: Vec<GraphNode> = self
+            .notes
+            .values()
+            .filter(|n| Self::has_tags(n, &tags))
+            .map(|n| GraphNode { note: self.summary(n), degree: graph.degree(&n.id) })
+            .collect();
+        nodes.sort_by(|a, b| a.note.id.cmp(&b.note.id));
+        let ids: std::collections::HashSet<&str> = nodes.iter().map(|n| n.note.id.as_str()).collect();
+        let edges = graph
+            .edges
+            .iter()
+            .filter(|e| ids.contains(e.source.as_str()) && ids.contains(e.target.as_str()))
+            .cloned()
+            .collect();
+        GraphView { nodes, edges }
     }
 
     fn unused_path(&self, base_slug: &str) -> (String, PathBuf) {
@@ -424,6 +514,12 @@ mod tests {
 
         let lit = vault.resolve("Lit Notes").unwrap();
         assert_eq!(vault.backlinks(&lit.id)[0].slug, "rust-tips");
+        // The link makes them neighbours in the similarity graph.
+        let similar = vault.similar(&lit.id);
+        assert_eq!(similar[0].note.slug, "rust-tips");
+        assert!(similar[0].linked);
+        assert_eq!(vault.graph_view(&["web".into()]).nodes.len(), 1);
+        assert!(vault.graph_view(&["web".into()]).edges.is_empty());
         let tags: Vec<_> = vault.tags().into_iter().map(|t| t.tag).collect();
         assert_eq!(tags, vec!["rust", "web"]);
     }

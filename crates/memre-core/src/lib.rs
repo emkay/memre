@@ -5,6 +5,7 @@
 pub mod config;
 pub mod note;
 pub mod search;
+pub mod similarity;
 pub mod slug;
 pub mod vault;
 

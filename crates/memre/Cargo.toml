@@ -22,3 +22,6 @@ hyper = "1"
 tokio-stream = "0.1"
 semver = "1"
 chrono = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
