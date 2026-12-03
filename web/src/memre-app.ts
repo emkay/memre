@@ -465,6 +465,10 @@ export class MemreApp extends LitElement {
     article {
       max-inline-size: 75ch;
     }
+    /* One step below film-prose's default (--s4) for the note title. */
+    .prose h1 {
+      font-size: var(--s3);
+    }
     /* film-prose styles its direct children; these reach further in. */
     .prose a {
       color: var(--film-color-link);
