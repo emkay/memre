@@ -1,6 +1,6 @@
 //! The notes directory and everything derived from it.
 
-use crate::note::{Frontmatter, MARKDOWN_OPTIONS, Note, split_frontmatter};
+use crate::note::{Frontmatter, MARKDOWN_OPTIONS, Note, NoteKind, split_frontmatter};
 use crate::search::SearchIndex;
 use crate::similarity::{self, Edge, Graph, Params};
 use pulldown_cmark::{Event, LinkType, Parser, Tag};
@@ -17,6 +17,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct NoteSummary {
     pub id: String,
+    pub kind: NoteKind,
     pub slug: String,
     pub title: String,
     pub tags: Vec<String>,
@@ -78,6 +79,18 @@ pub struct NoteDetail {
     pub backlinks: Vec<NoteSummary>,
     /// Neighbours in the similarity graph, strongest first.
     pub similar: Vec<Similar>,
+    /// Present for recipes.
+    pub recipe: Option<RecipeInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct RecipeInfo {
+    /// The recipe's own `servings`, if numeric (scaling needs it).
+    pub base_servings: Option<u32>,
+    /// What `html` was scaled to, if it was.
+    pub servings: Option<u32>,
+    /// Why the recipe didn't parse; `html` then shows the error.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -159,10 +172,10 @@ impl Vault {
         self.notes.is_empty()
     }
 
-    /// Top-level, visible `*.md` files only.
+    /// Top-level, visible `*.md` and `*.cook` files only.
     pub fn is_note_path(&self, path: &Path) -> bool {
         path.parent() == Some(self.root.as_path())
-            && path.extension().is_some_and(|e| e == "md")
+            && NoteKind::from_path(path).is_some()
             && !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'))
     }
 
@@ -180,6 +193,11 @@ impl Vault {
             for alias in &note.frontmatter.aliases {
                 self.slugs.entry(slugify(alias)).or_insert_with(|| note.id.clone());
             }
+        }
+        for note in self.notes.values() {
+            // Recipe files are often named like titles (`Chili Con Carne.cook`),
+            // so links resolve by the slugified name too.
+            self.slugs.entry(slugify(&note.slug)).or_insert_with(|| note.id.clone());
         }
         for note in self.notes.values() {
             self.slugs.insert(note.slug.clone(), note.id.clone());
@@ -262,6 +280,7 @@ impl Vault {
     fn summary(&self, note: &Note) -> NoteSummary {
         NoteSummary {
             id: note.id.clone(),
+            kind: note.kind,
             slug: note.slug.clone(),
             title: note.title.clone(),
             tags: note.tags.clone(),
@@ -319,13 +338,25 @@ impl Vault {
         out.into_iter().map(|n| self.summary(n)).collect()
     }
 
-    pub fn detail(&self, id: &str) -> Option<NoteDetail> {
+    /// Everything the UI shows for one note. Recipes are scaled to
+    /// `servings` when given and the recipe declares numeric servings.
+    pub fn detail(&self, id: &str, servings: Option<u32>) -> Option<NoteDetail> {
         let note = self.notes.get(id)?;
         let resolve = |slug: &str| self.slugs.get(slug).cloned();
+        let recipe = (note.kind == NoteKind::Recipe).then(|| {
+            let base_servings = note.recipe.as_ref().and_then(crate::recipe::base_servings);
+            RecipeInfo {
+                base_servings,
+                servings: base_servings.and(servings),
+                error: note.recipe_error.clone(),
+            }
+        });
+        let servings = recipe.as_ref().and_then(|r| r.servings);
         Some(NoteDetail {
+            recipe,
             note: self.summary(note),
             aliases: note.frontmatter.aliases.clone(),
-            html: note.render_html(resolve),
+            html: note.render(&resolve, servings),
             markdown: note.body.clone(),
             links: note
                 .links
@@ -398,9 +429,13 @@ impl Vault {
 
     /// A slug no file uses and no other note answers to as an alias (taking
     /// an alias would steal that note's `[[links]]`). `owner` may keep its own.
-    fn unused_path(&self, base_slug: &str, owner: Option<&str>) -> (String, PathBuf) {
+    /// Checks both note extensions, so `chili.md` and `chili.cook` never
+    /// share a slug.
+    fn unused_path(&self, base_slug: &str, owner: Option<&str>, kind: NoteKind) -> (String, PathBuf) {
         let taken = |slug: &str| {
-            self.root.join(format!("{slug}.md")).exists()
+            [NoteKind::Markdown, NoteKind::Recipe]
+                .iter()
+                .any(|k| self.root.join(format!("{slug}.{}", k.extension())).exists())
                 || self.slugs.get(slug).is_some_and(|id| Some(id.as_str()) != owner)
         };
         let mut slug = base_slug.to_string();
@@ -409,21 +444,33 @@ impl Vault {
             slug = format!("{base_slug}-{n}");
             n += 1;
         }
-        let path = self.root.join(format!("{slug}.md"));
+        let path = self.root.join(format!("{slug}.{}", kind.extension()));
         (slug, path)
     }
 
-    /// Create `<slug>.md` with frontmatter and an `# Title` heading.
-    pub fn create(&mut self, title: &str, tags: &[String]) -> Result<&Note> {
-        let (_, path) = self.unused_path(&slugify(title), None);
-        let frontmatter = Frontmatter {
+    /// Create `<slug>.md` with frontmatter and an `# Title` heading, or a
+    /// `<slug>.cook` recipe with a short Cooklang template.
+    pub fn create(&mut self, title: &str, tags: &[String], kind: NoteKind) -> Result<&Note> {
+        let (_, path) = self.unused_path(&slugify(title), None, kind);
+        let mut frontmatter = Frontmatter {
             id: Some(new_id()),
             tags: tags.iter().map(|t| normalize_tag(t)).filter(|t| !t.is_empty()).collect(),
             created: Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
             ..Default::default()
         };
+        let body = match kind {
+            NoteKind::Markdown => format!("\n# {title}\n\n"),
+            NoteKind::Recipe => {
+                // Recipes have no heading to take the title from.
+                frontmatter.title = Some(title.to_string());
+                frontmatter.extra.insert("servings".into(), 2.into());
+                "\n-- One paragraph per step. Ingredients: @salt{1%tsp}, cookware: #pot{},\n\
+                 -- timers: ~{10%minutes}. Lines starting with -- are comments.\n\n"
+                    .to_string()
+            }
+        };
         let yaml = serde_yaml_ng::to_string(&frontmatter)?;
-        std::fs::write(&path, format!("---\n{yaml}---\n\n# {title}\n\n"))?;
+        std::fs::write(&path, format!("---\n{yaml}---\n{body}"))?;
         let id = self.reload_path(&path)?.expect("just written");
         Ok(&self.notes[&id])
     }
@@ -449,8 +496,13 @@ impl Vault {
         let old_slug = note.slug.clone();
         let old_path = note.path.clone();
         let target = slugify(new_title);
-        let (new_slug, new_path) =
-            if target == old_slug { (old_slug.clone(), old_path.clone()) } else { self.unused_path(&target, Some(id)) };
+        // Links compare slugified names (a recipe file may be `Chili Con Carne.cook`).
+        let old_key = slugify(&old_slug);
+        let (new_slug, new_path) = if target == old_key {
+            (old_slug.clone(), old_path.clone())
+        } else {
+            self.unused_path(&target, Some(id), note.kind)
+        };
 
         note.set_title(new_title)?;
         let mut aliases = note.frontmatter.aliases.clone();
@@ -469,11 +521,16 @@ impl Vault {
 
         let mut rewritten = Vec::new();
         if new_slug != old_slug {
-            let others: Vec<PathBuf> =
-                self.notes.values().filter(|n| n.id != id).map(|n| n.path.clone()).collect();
+            // `[[wikilinks]]` only exist in markdown notes.
+            let others: Vec<PathBuf> = self
+                .notes
+                .values()
+                .filter(|n| n.id != id && n.kind == NoteKind::Markdown)
+                .map(|n| n.path.clone())
+                .collect();
             for path in others {
                 let text = std::fs::read_to_string(&path)?;
-                if let Some(updated) = rewrite_links(&text, &old_slug, &new_slug) {
+                if let Some(updated) = rewrite_links(&text, &old_key, &new_slug) {
                     std::fs::write(&path, updated)?;
                     rewritten.push(path.file_stem().unwrap().to_string_lossy().into_owned());
                     self.load_path(&path)?;
@@ -559,8 +616,8 @@ mod tests {
     fn rename_rewrites_links_and_keeps_alias() {
         let dir = temp_dir("rename");
         let mut vault = Vault::open(&dir, true).unwrap();
-        let target = vault.create("Old Name", &[]).unwrap().id.clone();
-        let other = vault.create("Other", &["x".into()]).unwrap().path.clone();
+        let target = vault.create("Old Name", &[], NoteKind::Markdown).unwrap().id.clone();
+        let other = vault.create("Other", &["x".into()], NoteKind::Markdown).unwrap().path.clone();
         let text = std::fs::read_to_string(&other).unwrap() + "See [[Old Name]] and [[old-name#sec|here]].\n";
         std::fs::write(&other, text).unwrap();
         vault.reload_path(&other).unwrap();
@@ -604,25 +661,25 @@ mod tests {
     fn rename_does_not_steal_another_notes_alias() {
         let dir = temp_dir("rename-alias");
         let mut vault = Vault::open(&dir, true).unwrap();
-        let x = vault.create("Foo", &[]).unwrap().id.clone();
+        let x = vault.create("Foo", &[], NoteKind::Markdown).unwrap().id.clone();
         vault.rename(&x, "Renamed").unwrap(); // X keeps alias "foo"
-        let linker = vault.create("Linker", &[]).unwrap().path.clone();
+        let linker = vault.create("Linker", &[], NoteKind::Markdown).unwrap().path.clone();
         std::fs::write(&linker, std::fs::read_to_string(&linker).unwrap() + "[[foo]]\n").unwrap();
         vault.reload_path(&linker).unwrap();
 
-        let bar = vault.create("Bar", &[]).unwrap().id.clone();
+        let bar = vault.create("Bar", &[], NoteKind::Markdown).unwrap().id.clone();
         let r = vault.rename(&bar, "Foo").unwrap();
         assert_eq!(r.new_slug, "foo-2");
         assert_eq!(vault.resolve("foo").unwrap().id, x);
         // Creating a note with that title doesn't take it either.
-        assert_eq!(vault.create("Foo", &[]).unwrap().slug, "foo-3");
+        assert_eq!(vault.create("Foo", &[], NoteKind::Markdown).unwrap().slug, "foo-3");
     }
 
     #[test]
     fn copied_note_gets_its_own_id() {
         let dir = temp_dir("copy");
         let mut vault = Vault::open(&dir, true).unwrap();
-        let a = vault.create("A", &[]).unwrap().clone();
+        let a = vault.create("A", &[], NoteKind::Markdown).unwrap().clone();
         let copy = dir.join("a-copy.md");
         std::fs::copy(&a.path, &copy).unwrap();
         let new_id = vault.reload_path(&copy).unwrap().unwrap();
@@ -647,11 +704,49 @@ mod tests {
     }
 
     #[test]
+    fn recipes_live_alongside_notes() {
+        let dir = temp_dir("recipes");
+        std::fs::write(
+            dir.join("Tomato Sauce.cook"),
+            "---\ntitle: Tomato sauce\nservings: 2\n---\nSimmer @tomatoes{400%g} with @garlic{2%cloves}.\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("menu.md"), "# Menu\n\nPasta with [[Tomato Sauce]].\n").unwrap();
+        let mut vault = Vault::open(&dir, true).unwrap();
+        assert_eq!(vault.len(), 2);
+        let sauce = vault.resolve("tomato-sauce").unwrap().clone();
+        assert_eq!(sauce.kind, NoteKind::Recipe);
+        assert!(std::fs::read_to_string(dir.join("Tomato Sauce.cook")).unwrap().starts_with("---\nid: "));
+        assert_eq!(vault.backlinks(&sauce.id)[0].slug, "menu");
+        assert_eq!(vault.list(&["recipe".into()]).len(), 1);
+        assert_eq!(vault.search("garlic", &[], 5).unwrap()[0].note.id, sauce.id);
+
+        let pasta = vault.create("Pasta Pomodoro", &["dinner".into()], NoteKind::Recipe).unwrap().clone();
+        assert!(pasta.path.ends_with("pasta-pomodoro.cook"));
+        let mut text = std::fs::read_to_string(&pasta.path).unwrap();
+        text.push_str("Toss @spaghetti{200%g} with @@tomato sauce{}.\n");
+        std::fs::write(&pasta.path, text).unwrap();
+        vault.reload_path(&pasta.path).unwrap();
+        let detail = vault.detail(&pasta.id, Some(4)).unwrap();
+        let info = detail.recipe.unwrap();
+        assert_eq!((info.base_servings, info.servings), (Some(2), Some(4)));
+        assert!(detail.html.contains("400 g") && detail.html.contains(&format!("#/note/{}", sauce.id)), "{}", detail.html);
+
+        // Renaming a recipe keeps .cook and fixes [[links]] in markdown.
+        vault.rename(&sauce.id, "Marinara").unwrap();
+        assert!(dir.join("marinara.cook").exists());
+        let menu = std::fs::read_to_string(dir.join("menu.md")).unwrap();
+        assert!(menu.contains("[[marinara|Tomato Sauce]]"), "{menu}");
+        // No slug clash across extensions.
+        assert_eq!(vault.create("Marinara", &[], NoteKind::Markdown).unwrap().slug, "marinara-2");
+    }
+
+    #[test]
     fn create_avoids_collisions() {
         let dir = temp_dir("create");
         let mut vault = Vault::open(&dir, true).unwrap();
-        vault.create("Same", &[]).unwrap();
-        let second = vault.create("Same", &[]).unwrap();
+        vault.create("Same", &[], NoteKind::Markdown).unwrap();
+        let second = vault.create("Same", &[], NoteKind::Markdown).unwrap();
         assert_eq!(second.slug, "same-2");
     }
 }

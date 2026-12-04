@@ -145,14 +145,25 @@ struct NoteKey {
     key: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct NoteParams {
+    /// Recipes only: scale to this many servings.
+    servings: Option<u32>,
+}
+
 #[endpoint { method = GET, path = "/api/notes/{key}" }]
-async fn get_note(rqctx: RequestContext<App>, path: Path<NoteKey>) -> Result<HttpResponseOk<NoteDetail>, HttpError> {
+async fn get_note(
+    rqctx: RequestContext<App>,
+    path: Path<NoteKey>,
+    params: Query<NoteParams>,
+) -> Result<HttpResponseOk<NoteDetail>, HttpError> {
     check_host(&rqctx)?;
     let key = path.into_inner().key;
+    let servings = params.into_inner().servings.map(|n| n.clamp(1, 1000));
     let vault = rqctx.context().vault.read().unwrap();
     vault
         .resolve(&key)
-        .and_then(|n| vault.detail(&n.id))
+        .and_then(|n| vault.detail(&n.id, servings))
         .map(HttpResponseOk)
         .ok_or_else(|| HttpError::for_not_found(None, format!("no note {key:?}")))
 }

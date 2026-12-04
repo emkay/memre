@@ -3,6 +3,7 @@ mod watch;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use memre_core::note::NoteKind;
 use memre_core::{Config, Vault};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,13 +22,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Create a note and open it in $EDITOR.
+    /// Create a note (or with --recipe, a Cooklang recipe) and open it in $EDITOR.
     New {
         /// Title; the filename is its slug.
         title: Vec<String>,
         /// Tag to add (repeatable).
         #[arg(short, long = "tag")]
         tags: Vec<String>,
+        /// Create a `.cook` recipe instead of a markdown note.
+        #[arg(short, long)]
+        recipe: bool,
         /// Create the file but don't open the editor.
         #[arg(long)]
         no_edit: bool,
@@ -77,14 +81,15 @@ fn main() -> Result<()> {
     let dir = config.notes_dir.clone();
 
     match cli.command {
-        Cmd::New { title, tags, no_edit } => {
+        Cmd::New { title, tags, recipe, no_edit } => {
             let title = if title.is_empty() {
                 chrono::Local::now().format("%Y-%m-%d %H%M").to_string()
             } else {
                 title.join(" ")
             };
             let mut vault = Vault::open(&dir, true)?;
-            let path = vault.create(&title, &tags)?.path.clone();
+            let kind = if recipe { NoteKind::Recipe } else { NoteKind::Markdown };
+            let path = vault.create(&title, &tags, kind)?.path.clone();
             println!("{}", path.display());
             if !no_edit {
                 edit(&mut vault, &path)?;

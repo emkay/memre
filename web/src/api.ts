@@ -2,6 +2,7 @@
 
 export interface NoteSummary {
   id: string
+  kind: 'markdown' | 'recipe'
   slug: string
   title: string
   tags: string[]
@@ -44,6 +45,16 @@ export interface NoteDetail {
   links: LinkRef[]
   backlinks: NoteSummary[]
   similar: Similar[]
+  /** Present for Cooklang recipes. */
+  recipe: RecipeInfo | null
+}
+
+export interface RecipeInfo {
+  /** The recipe's own servings, if numeric; scaling needs it. */
+  base_servings: number | null
+  /** What `html` was scaled to, if it was. */
+  servings: number | null
+  error: string | null
 }
 
 export interface Edge extends Connection {
@@ -81,8 +92,9 @@ export function listNotes(q: string, tags: string[], signal?: AbortSignal): Prom
   return get(`/api/notes?${params}`, signal)
 }
 
-export function getNote(key: string, signal?: AbortSignal): Promise<NoteDetail> {
-  return get(`/api/notes/${encodeURIComponent(key)}`, signal)
+export function getNote(key: string, signal?: AbortSignal, servings?: number): Promise<NoteDetail> {
+  const qs = servings ? `?servings=${servings}` : ''
+  return get(`/api/notes/${encodeURIComponent(key)}${qs}`, signal)
 }
 
 export function getGraph(tags: string[], signal?: AbortSignal): Promise<GraphView> {

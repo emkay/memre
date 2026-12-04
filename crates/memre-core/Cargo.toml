@@ -19,3 +19,4 @@ dirs = "7"
 regex = "1"
 chrono = { version = "0.4", features = ["serde"] }
 ammonia = "4"
+cooklang = { version = "0.23", default-features = false, features = ["bundled_units"] }

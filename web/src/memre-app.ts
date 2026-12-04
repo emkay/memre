@@ -61,6 +61,7 @@ export class MemreApp extends LitElement {
     graph: { state: true },
     error: { state: true },
     narrow: { state: true },
+    servings: { state: true },
   }
 
   declare route: Route
@@ -72,6 +73,8 @@ export class MemreApp extends LitElement {
   declare error: string
   /** Phone-sized viewport: lists instead of tables. */
   declare narrow: boolean
+  /** Servings the open recipe is scaled to; null for as written. */
+  declare servings: number | null
 
   private unsubscribe?: () => void
   private searchTimer?: number
@@ -87,6 +90,7 @@ export class MemreApp extends LitElement {
     this.graph = null
     this.error = ''
     this.narrow = this.narrowQuery.matches
+    this.servings = null
   }
 
   connectedCallback () {
@@ -116,6 +120,8 @@ export class MemreApp extends LitElement {
       this.notes = null
       this.detail = null
     }
+    // Scaling belongs to one recipe.
+    if (prev.kind !== 'note' || this.route.kind !== 'note' || prev.key !== this.route.key) this.servings = null
     this.load()
     if (prev.kind !== this.route.kind) window.scrollTo(0, 0)
   }
@@ -164,7 +170,7 @@ export class MemreApp extends LitElement {
         listNotes('', [r.tag], signal).then(n => ((this.notes = n), done()), this.fail)
         break
       case 'note':
-        getNote(r.key, signal).then(
+        getNote(r.key, signal, this.servings ?? undefined).then(
           d => ((this.detail = d), done()),
           e => (e instanceof NotFound ? (this.detail = 'not-found') : this.fail(e)),
         )
@@ -440,8 +446,9 @@ export class MemreApp extends LitElement {
             </film-cluster>
           </film-cluster>
           ${d.note.tags.length ? html`<film-cluster space="s-2" align="center">${d.note.tags.map(tagLink)}</film-cluster>` : nothing}
+          ${this.renderServings(d)}
 
-          <film-prose class="prose">${unsafeHTML(d.html)}</film-prose>
+          <film-prose class=${d.recipe ? 'prose recipe' : 'prose'}>${unsafeHTML(d.html)}</film-prose>
 
           ${this.renderRefs('Links to', d.links.map(l => l.note ?? l.slug))} ${this.renderRefs('Linked from', d.backlinks)}
           ${this.renderSimilar(d)}
@@ -449,6 +456,32 @@ export class MemreApp extends LitElement {
           <film-text size="s-1" tone="muted" class="path">${d.note.path}</film-text>
         </film-stack>
       </article>
+    `
+  }
+
+  /** Scale a recipe that declares numeric servings. */
+  private renderServings (d: NoteDetail) {
+    const base = d.recipe?.base_servings
+    if (!base) return nothing
+    const current = d.recipe?.servings ?? base
+    const onChange = (e: Event) => {
+      const n = Math.round(Number((e.target as HTMLInputElement).value))
+      if (!Number.isFinite(n) || n < 1 || n === current) return
+      this.servings = n === base ? null : n
+      this.load()
+    }
+    const reset = (e: Event) => {
+      e.preventDefault()
+      this.servings = null
+      this.load()
+    }
+    return html`
+      <film-cluster space="s-1" align="end" class="servings">
+        <film-number-input label="Servings" min="1" max="100" step="1" .value=${current} @change=${onChange}></film-number-input>
+        ${current !== base
+          ? html`<film-text size="s-1" tone="muted">scaled from ${base} · <a href="#" @click=${reset}>reset</a></film-text>`
+          : nothing}
+      </film-cluster>
     `
   }
 
@@ -672,6 +705,56 @@ export class MemreApp extends LitElement {
     }
     .prose img {
       max-width: 100%;
+    }
+    /* Recipes (classes come from the server; see recipe.rs). Section
+       headings sit well below film-prose's h2 so the title stays in charge. */
+    .recipe h2 {
+      font-size: var(--s1);
+    }
+    .recipe h3 {
+      font-size: var(--s0);
+    }
+    /* Recipes (classes come from the server; see recipe.rs). */
+    .recipe .recipe-meta {
+      color: var(--film-color-text-muted);
+    }
+    .recipe .ingredients {
+      columns: 2 14rem;
+      column-gap: var(--s2);
+      padding-inline-start: var(--s1);
+    }
+    .recipe .ingredients li {
+      break-inside: avoid;
+    }
+    .recipe .qty,
+    .recipe .note {
+      color: var(--film-color-text-muted);
+    }
+    .recipe .ingredients .qty {
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+      color: var(--film-color-text);
+    }
+    .recipe .ingredient {
+      font-weight: 600;
+    }
+    .recipe .cookware {
+      font-style: italic;
+    }
+    .recipe .timer {
+      padding: 0 0.25em;
+      border: var(--border-thin) solid var(--film-color-border);
+      background: var(--film-color-surface);
+      white-space: nowrap;
+    }
+    .recipe .steps li + li {
+      margin-block-start: var(--s-1);
+    }
+    .servings film-number-input {
+      inline-size: 8rem;
+    }
+    .servings a {
+      color: var(--film-color-link);
     }
     .refs {
       padding-block-start: var(--s0);

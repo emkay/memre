@@ -32,6 +32,34 @@ or [[other-note#heading]].
   never changes, so the web UI's URLs survive renames.
 - Unknown frontmatter keys are preserved.
 
+## Recipes
+
+`.cook` files in the notes folder are [Cooklang](https://cooklang.org) recipes,
+parsed with the official [`cooklang`](https://crates.io/crates/cooklang) crate.
+They're notes like any other: frontmatter `id`/`title`/`tags` (plus an automatic
+`#recipe` tag), searchable, and part of the graph.
+
+```cooklang
+---
+title: Chili con carne
+tags: [dinner, spicy]
+servings: 4
+prep time: 15 min
+cook time: 1 hour
+---
+
+Brown @ground beef{500%g} with @onion{1}(diced) in a #dutch oven{}.
+
+Simmer for ~{1%hour}. Serve with @@cornbread{1%batch}.
+```
+
+- The page shows ingredients (repeat mentions merged), cookware and numbered
+  steps, and a servings control that scales quantities when `servings` is a number.
+- `@@other recipe{}` references link to that recipe (Links to / Linked from).
+- `[[Chili con carne]]` in a markdown note links to the recipe.
+- A recipe with a syntax error still loads and shows the parser's message.
+- `memre new --recipe Chili con carne -t dinner` starts one from a template.
+
 ## The graph
 
 Every note is a node; edges connect similar notes. An edge's score (0–1) blends
@@ -50,6 +78,7 @@ the score breakdown in the terminal.
 
 ```sh
 memre new Graph of notes -t rust -t ideas   # create and open in $EDITOR
+memre new -r Pumpkin pie -t baking          # a Cooklang recipe (.cook)
 memre edit graph                            # by slug, alias, id or best search hit
 memre ls -t ideas
 memre search tf-idf

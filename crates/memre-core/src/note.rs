@@ -81,9 +81,44 @@ fn set_yaml_key(yaml: &str, key: &str, value: Option<&Value>, prepend: bool) -> 
     })
 }
 
+/// What kind of file a note is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NoteKind {
+    /// `*.md`
+    Markdown,
+    /// `*.cook`, a Cooklang recipe
+    Recipe,
+}
+
+impl NoteKind {
+    pub fn from_path(path: &Path) -> Option<NoteKind> {
+        match path.extension()?.to_str()? {
+            "md" => Some(NoteKind::Markdown),
+            "cook" => Some(NoteKind::Recipe),
+            _ => None,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            NoteKind::Markdown => "md",
+            NoteKind::Recipe => "cook",
+        }
+    }
+}
+
+/// Every recipe carries this tag, so recipes are easy to filter.
+pub const RECIPE_TAG: &str = "recipe";
+
 /// A parsed note file.
 #[derive(Debug, Clone)]
 pub struct Note {
+    pub kind: NoteKind,
+    /// The parsed recipe, for `.cook` files that parse.
+    pub recipe: Option<cooklang::Recipe>,
+    /// Why a `.cook` file didn't parse.
+    pub recipe_error: Option<String>,
     /// Frontmatter `id`, or `~<slug>` for a file that hasn't been given one yet.
     pub id: String,
     /// File stem.
@@ -127,6 +162,12 @@ static SANITIZER: LazyLock<ammonia::Builder<'static>> = LazyLock::new(|| {
     let mut b = ammonia::Builder::default();
     b.add_tags(["input"])
         .add_tag_attributes("input", ["type", "checked", "disabled"])
+        .add_tag_attributes("ol", ["start"])
+        // Recipe markup (see recipe.rs); only these exact classes survive.
+        .add_allowed_classes("span", ["ingredient", "cookware", "timer", "qty", "note"])
+        .add_allowed_classes("ul", ["ingredients", "cookware-list"])
+        .add_allowed_classes("ol", ["steps"])
+        .add_allowed_classes("p", ["recipe-meta"])
         .attribute_filter(|element, attribute, value| match (element, attribute) {
             ("input", "type") if value != "checkbox" => None,
             _ => Some(value.into()),
@@ -171,6 +212,9 @@ impl Note {
         let Some(slug) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
             bail!("bad note filename {}", path.display());
         };
+        if NoteKind::from_path(path) == Some(NoteKind::Recipe) {
+            return Ok(Note::parse_recipe(path, text, slug, frontmatter, raw_frontmatter, body, modified));
+        }
 
         let mut tags: Vec<String> = Vec::new();
         let mut push_tag = |t: &str| {
@@ -252,6 +296,9 @@ impl Note {
             .unwrap_or_else(|| slug.clone());
 
         Ok(Note {
+            kind: NoteKind::Markdown,
+            recipe: None,
+            recipe_error: None,
             id: frontmatter.id.clone().unwrap_or_else(|| format!("~{slug}")),
             slug,
             path: path.to_path_buf(),
@@ -264,6 +311,52 @@ impl Note {
             plain_text,
             modified,
         })
+    }
+
+    /// A `.cook` file. Cooklang owns `#` (cookware), so there are no inline
+    /// tags; tags come from the frontmatter plus `recipe`.
+    #[allow(clippy::too_many_arguments)]
+    fn parse_recipe(
+        path: &Path,
+        text: &str,
+        slug: String,
+        frontmatter: Frontmatter,
+        raw_frontmatter: String,
+        body: &str,
+        modified: DateTime<Utc>,
+    ) -> Note {
+        let (recipe, recipe_error) = match crate::recipe::parse(text) {
+            Ok(r) => (Some(r), None),
+            Err(e) => (None, Some(e)),
+        };
+        let mut tags: Vec<String> = Vec::new();
+        let recipe_tags = recipe.as_ref().map(crate::recipe::tags).unwrap_or_default();
+        for t in frontmatter.tags.iter().chain(&recipe_tags).map(|t| normalize_tag(t)).chain([RECIPE_TAG.to_string()]) {
+            if !t.is_empty() && !tags.contains(&t) {
+                tags.push(t);
+            }
+        }
+        let title = frontmatter
+            .title
+            .clone()
+            .or_else(|| recipe.as_ref().and_then(crate::recipe::title))
+            .unwrap_or_else(|| slug.clone());
+        Note {
+            kind: NoteKind::Recipe,
+            links: recipe.as_ref().map(crate::recipe::links).unwrap_or_default(),
+            plain_text: recipe.as_ref().map(crate::recipe::plain_text).unwrap_or_else(|| body.to_string()),
+            recipe,
+            recipe_error,
+            id: frontmatter.id.clone().unwrap_or_else(|| format!("~{slug}")),
+            slug,
+            path: path.to_path_buf(),
+            title,
+            tags,
+            frontmatter,
+            raw_frontmatter,
+            body: body.to_string(),
+            modified,
+        }
     }
 
     pub fn has_stable_id(&self) -> bool {
@@ -311,6 +404,26 @@ impl Note {
     /// `#/missing/<slug>`. Raw HTML, event handlers and `javascript:` URLs in
     /// the note are stripped, since note files can come from anywhere.
     pub fn render_html(&self, resolve: impl Fn(&str) -> Option<String>) -> String {
+        self.render(&resolve, None)
+    }
+
+    /// Like [`render_html`](Self::render_html); recipes are scaled to
+    /// `servings` when given and possible.
+    pub fn render(&self, resolve: &dyn Fn(&str) -> Option<String>, servings: Option<u32>) -> String {
+        if self.kind == NoteKind::Recipe {
+            let html = match (&self.recipe, &self.recipe_error) {
+                (Some(recipe), _) => {
+                    let scaled = servings.and_then(|n| crate::recipe::scaled(recipe, n));
+                    crate::recipe::render_html(scaled.as_ref().unwrap_or(recipe), &self.title, resolve)
+                }
+                (None, error) => format!(
+                    "<h1>{}</h1>\n<p>This recipe has a Cooklang error:</p>\n<pre>{}</pre>\n",
+                    ammonia::clean_text(&self.title),
+                    ammonia::clean_text(error.as_deref().unwrap_or("unknown error")),
+                ),
+            };
+            return SANITIZER.clean(&html).to_string();
+        }
         let events = Parser::new_ext(&self.body, MARKDOWN_OPTIONS).map(|event| match event {
             Event::Start(Tag::Link { link_type: link_type @ LinkType::WikiLink { .. }, dest_url, title, id }) => {
                 let slug = slugify(dest_url.split('#').next().unwrap_or(""));
@@ -437,6 +550,35 @@ mod tests {
         assert!(html.contains("<img src=\"x\">"), "{html}");
         assert!(html.contains("href=\"https://ok.example\""), "{html}");
         assert!(html.contains("type=\"checkbox\""), "{html}");
+    }
+
+    #[test]
+    fn recipes_are_notes() {
+        let text = "---\nid: R1\ntags: [dinner]\nservings: 2\n---\nCook @rice{1%cup} in a #pot{} with @@stock{250%ml}.\n";
+        let n = Note::parse(Path::new("/n/Rice Pilaf.cook"), text, Utc::now()).unwrap();
+        assert_eq!(n.kind, NoteKind::Recipe);
+        assert_eq!(n.id, "R1");
+        assert_eq!(n.title, "Rice Pilaf");
+        assert_eq!(n.tags, vec!["dinner", "recipe"]);
+        assert_eq!(n.links, vec!["stock"]);
+        assert!(n.plain_text.contains("rice"), "{}", n.plain_text);
+        let html = n.render(&|_| None, Some(4));
+        // Scaled 2 → 4 servings (the crate also normalises units: cup → c).
+        assert!(html.contains("<span class=\"qty\">2 c</span> rice"), "{html}");
+        assert!(html.contains("<span class=\"qty\">500 ml</span> stock"), "{html}");
+        assert!(html.contains("class=\"ingredient\""), "{html}");
+        // Editing frontmatter works the same as for markdown.
+        let mut n = n;
+        n.set_title("Pilaf").unwrap();
+        assert!(n.to_file_string().contains("title: Pilaf\n---\nCook @rice"));
+    }
+
+    #[test]
+    fn broken_recipe_still_loads() {
+        let n = Note::parse(Path::new("/n/bad.cook"), "Add @salt{1%tsp", Utc::now()).unwrap();
+        assert_eq!(n.kind, NoteKind::Recipe);
+        let html = n.render_html(|_| None);
+        assert!(html.contains("<h1>bad</h1>"), "{html}");
     }
 
     #[test]
