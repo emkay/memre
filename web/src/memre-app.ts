@@ -1,4 +1,4 @@
-import { LitElement, css, html, nothing } from 'lit'
+import { LitElement, css, html, nothing, type TemplateResult } from 'lit'
 import { unsafeHTML } from 'lit/directives/unsafe-html.js'
 import './memre-graph.ts'
 import {
@@ -15,24 +15,9 @@ import {
   type Similar,
   type TagCount,
 } from './api.ts'
+import { href, parseRoute, section, type Route } from './routes.ts'
 import type { TableColumn, TableRow } from '@mk/film/data/table'
 
-type Route =
-  | { kind: 'home' }
-  | { kind: 'note'; key: string }
-  | { kind: 'missing'; slug: string }
-  | { kind: 'graph'; focus: string }
-
-function parseRoute(hash: string): Route {
-  if (hash === '#/graph') return { kind: 'graph', focus: '' }
-  const [, kind, rest] = hash.match(/^#\/(note|missing|graph)\/(.+)$/) ?? []
-  if (kind === 'note') return { kind: 'note', key: decodeURIComponent(rest) }
-  if (kind === 'missing') return { kind: 'missing', slug: decodeURIComponent(rest) }
-  if (kind === 'graph') return { kind: 'graph', focus: decodeURIComponent(rest) }
-  return { kind: 'home' }
-}
-
-const noteHref = (id: string) => `#/note/${encodeURIComponent(id)}`
 const score = (n: number) => n.toFixed(2)
 
 /** Plain-language reason two notes are connected. */
@@ -45,49 +30,63 @@ function why (c: { text: number; linked: boolean; shared_tags: string[] }): stri
 }
 
 const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+const relFmt = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })
+const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
+  ['year', 365 * 86400],
+  ['month', 30 * 86400],
+  ['week', 7 * 86400],
+  ['day', 86400],
+  ['hour', 3600],
+  ['minute', 60],
+]
+
+/** "3 days ago", "last week", "now". */
+function ago (iso: string): string {
+  const secs = (new Date(iso).getTime() - Date.now()) / 1000
+  for (const [unit, size] of UNITS) {
+    if (Math.abs(secs) >= size) return relFmt.format(Math.round(secs / size), unit)
+  }
+  return relFmt.format(0, 'second')
+}
+
+/** A tag that links to its page. */
+const tagLink = (tag: string) => html`<a class="tag-link" href=${href.tag(tag)}><film-tag>#${tag}</film-tag></a>`
 
 export class MemreApp extends LitElement {
   static properties = {
-    query: { state: true },
-    selectedTags: { state: true },
+    route: { state: true },
     notes: { state: true },
     tags: { state: true },
-    route: { state: true },
     detail: { state: true },
+    graph: { state: true },
     error: { state: true },
     narrow: { state: true },
-    graph: { state: true },
   }
 
-  declare query: string
-  declare selectedTags: string[]
-  declare notes: ListedNote[]
-  declare tags: TagCount[]
   declare route: Route
+  /** Notes for the notes index or the current tag page. */
+  declare notes: ListedNote[] | null
+  declare tags: TagCount[]
   declare detail: NoteDetail | null | 'not-found'
-  declare error: string
-  /** Phone-sized viewport: show one pane at a time instead of a split. */
-  declare narrow: boolean
   declare graph: GraphView | null
+  declare error: string
+  /** Phone-sized viewport: lists instead of tables. */
+  declare narrow: boolean
 
   private unsubscribe?: () => void
   private searchTimer?: number
-  private listAbort?: AbortController
-  private noteAbort?: AbortController
-  private graphAbort?: AbortController
+  private abort?: AbortController
   private narrowQuery = window.matchMedia('(max-width: 48rem)')
 
   constructor () {
     super()
-    this.query = ''
-    this.selectedTags = []
-    this.notes = []
-    this.tags = []
     this.route = parseRoute(location.hash)
+    this.notes = null
+    this.tags = []
     this.detail = null
+    this.graph = null
     this.error = ''
     this.narrow = this.narrowQuery.matches
-    this.graph = null
   }
 
   connectedCallback () {
@@ -95,8 +94,8 @@ export class MemreApp extends LitElement {
     window.addEventListener('hashchange', this.onHashChange)
     window.addEventListener('keydown', this.onKeyDown)
     this.narrowQuery.addEventListener('change', this.onNarrowChange)
-    this.unsubscribe = subscribe(() => this.refreshAll())
-    this.refreshAll()
+    this.unsubscribe = subscribe(() => this.load())
+    this.load()
   }
 
   disconnectedCallback () {
@@ -107,11 +106,28 @@ export class MemreApp extends LitElement {
     this.unsubscribe?.()
   }
 
+  // ---- routing & data -----------------------------------------------------
+
   private onHashChange = () => {
-    const wasGraph = this.route.kind === 'graph'
+    const prev = this.route
     this.route = parseRoute(location.hash)
-    this.loadNote()
-    if (this.route.kind === 'graph' && !wasGraph) this.loadGraph()
+    // Clear the previous page's data so it never flashes under a new heading.
+    if (prev.kind !== this.route.kind) {
+      this.notes = null
+      this.detail = null
+    }
+    this.load()
+    if (prev.kind !== this.route.kind) window.scrollTo(0, 0)
+  }
+
+  /** Go to `target`; `replace` avoids a history entry per keystroke. */
+  private navigate (target: string, replace = false) {
+    if (replace) {
+      history.replaceState(null, '', target)
+      this.onHashChange()
+    } else {
+      location.hash = target
+    }
   }
 
   private onNarrowChange = () => {
@@ -127,190 +143,307 @@ export class MemreApp extends LitElement {
     this.renderRoot.querySelector<HTMLElement>('film-search')?.focus()
   }
 
-  private refreshAll () {
-    this.loadList()
-    this.loadNote()
-    this.loadGraph()
-    listTags().then(t => (this.tags = t), this.fail)
-  }
-
   private fail = (e: unknown) => {
     if (e instanceof DOMException && e.name === 'AbortError') return
     this.error = e instanceof Error ? e.message : String(e)
   }
 
-  private loadList () {
-    this.listAbort?.abort()
-    this.listAbort = new AbortController()
-    listNotes(this.query, this.selectedTags, this.listAbort.signal).then(n => {
-      this.notes = n
-      this.error = ''
-    }, this.fail)
-  }
-
-  private loadNote () {
-    this.noteAbort?.abort()
-    const route = this.route
-    if (route.kind !== 'note') {
-      this.detail = null
-      return
+  /** Fetch what the current route needs (and the tag list, used everywhere). */
+  private load () {
+    this.abort?.abort()
+    const abort = (this.abort = new AbortController())
+    const { signal } = abort
+    listTags().then(t => (this.tags = t), this.fail)
+    const r = this.route
+    const done = () => (this.error = '')
+    switch (r.kind) {
+      case 'notes':
+        listNotes(r.q, r.tags, signal).then(n => ((this.notes = n), done()), this.fail)
+        break
+      case 'tag':
+        listNotes('', [r.tag], signal).then(n => ((this.notes = n), done()), this.fail)
+        break
+      case 'note':
+        getNote(r.key, signal).then(
+          d => ((this.detail = d), done()),
+          e => (e instanceof NotFound ? (this.detail = 'not-found') : this.fail(e)),
+        )
+        break
+      case 'graph':
+        getGraph(r.tags, signal).then(g => ((this.graph = g), done()), this.fail)
+        break
     }
-    this.noteAbort = new AbortController()
-    getNote(route.key, this.noteAbort.signal).then(
-      d => (this.detail = d),
-      e => (e instanceof NotFound ? (this.detail = 'not-found') : this.fail(e)),
-    )
-  }
-
-  /** The graph is only fetched while it's on screen. */
-  private loadGraph () {
-    if (this.route.kind !== 'graph') return
-    this.graphAbort?.abort()
-    this.graphAbort = new AbortController()
-    getGraph(this.selectedTags, this.graphAbort.signal).then(g => (this.graph = g), this.fail)
   }
 
   private onSearchInput (e: Event) {
-    this.query = (e.target as HTMLInputElement).value ?? ''
+    const q = (e.target as HTMLInputElement).value ?? ''
     clearTimeout(this.searchTimer)
-    this.searchTimer = window.setTimeout(() => this.loadList(), 120)
+    this.searchTimer = window.setTimeout(() => {
+      const tags = this.route.kind === 'notes' ? this.route.tags : []
+      // Typing from another page opens the index; refining a search replaces it.
+      this.navigate(href.notes(q, tags), this.route.kind === 'notes')
+    }, 150)
   }
 
-  private toggleTag (tag: string) {
-    this.selectedTags = this.selectedTags.includes(tag)
-      ? this.selectedTags.filter(t => t !== tag)
-      : [...this.selectedTags, tag]
-    this.loadList()
-    this.loadGraph()
-  }
+  // ---- layout -------------------------------------------------------------
 
   render () {
-    if (this.narrow) {
-      return this.route.kind === 'home'
-        ? this.renderSidebar()
-        : this.renderMainPane(html`<film-link href="#/">← All notes</film-link>`)
-    }
+    const current = section(this.route)
+    const q = this.route.kind === 'notes' ? this.route.q : ''
+    const navLink = (name: typeof current, target: string, label: string) =>
+      html`<film-link href=${target} aria-current=${current === name ? 'page' : 'false'}>${label}</film-link>`
     return html`
-      <film-split-panel position="30" min="18" max="60">
-        ${this.renderSidebar('start')} ${this.renderMainPane(nothing, 'end')}
-      </film-split-panel>
-    `
-  }
-
-  private renderSidebar (slot?: string) {
-    return html`
-      <section slot=${slot ?? nothing} class="pane sidebar" aria-label="Notes">
-        <film-stack space="s0">
-          <nav aria-label="Views">
-            <film-cluster space="s0">
-              <film-link href="#/" aria-current=${this.route.kind === 'graph' ? 'false' : 'page'}>Notes</film-link>
-              <film-link href="#/graph" aria-current=${this.route.kind === 'graph' ? 'page' : 'false'}>Graph</film-link>
+      <header class="topbar">
+        <film-cluster space="s0" align="center" justify="space-between">
+          <film-cluster space="s1" align="center" class="topbar-start">
+            <a class="brand" href=${href.notes()}>memre</a>
+            <film-search
+              class="search"
+              aria-label="Search notes"
+              placeholder="Search…  ( / )"
+              .value=${q}
+              @input=${this.onSearchInput}
+              @film-search=${this.onSearchInput}
+            ></film-search>
+          </film-cluster>
+          <nav aria-label="Sections">
+            <film-cluster space="s1">
+              ${navLink('notes', href.notes(), 'Notes')} ${navLink('tags', href.tags(), 'Tags')}
+              ${navLink('graph', href.graph(), 'Graph')}
             </film-cluster>
           </nav>
-          <film-search
-            label="Search notes"
-            placeholder="Search…  ( / )"
-            .value=${this.query}
-            @input=${this.onSearchInput}
-            @film-search=${this.onSearchInput}
-          ></film-search>
-          ${this.renderTagFilter()} ${this.renderList()}
-        </film-stack>
-      </section>
-    `
-  }
-
-  private renderMainPane (header: unknown, slot?: string) {
-    return html`
-      <main slot=${slot ?? nothing} class="pane">
-        <film-stack space="s0">
-          ${header}
-          ${this.error ? html`<film-alert variant="danger">${this.error}</film-alert>` : nothing}
-          ${this.renderMain()}
-        </film-stack>
+        </film-cluster>
+      </header>
+      <main>
+        ${this.error ? html`<film-alert variant="danger">${this.error}</film-alert>` : nothing} ${this.renderPage()}
       </main>
     `
   }
 
-  private renderTagFilter () {
-    if (!this.tags.length) return nothing
+  private renderPage () {
+    const r = this.route
+    switch (r.kind) {
+      case 'notes':
+        return this.renderNotesIndex(r.q, r.tags)
+      case 'tags':
+        return this.renderTagsIndex()
+      case 'tag':
+        return this.renderTagPage(r.tag)
+      case 'note':
+        return this.renderNotePage()
+      case 'missing':
+        return html`
+          <film-alert variant="warning">
+            There's no note called <code>${r.slug}</code> yet. Create it with <code>memre new ${r.slug}</code>.
+          </film-alert>
+        `
+      case 'graph':
+        return this.renderGraph(r.focus, r.tags)
+    }
+  }
+
+  /** Page heading with optional aside (counts, actions). */
+  private pageHeader (title: unknown, aside: unknown = nothing, crumbs: TemplateResult | typeof nothing = nothing) {
     return html`
-      <film-cluster space="s-2" role="group" aria-label="Filter by tag">
-        ${this.tags.map(({ tag, count }) => {
-          const on = this.selectedTags.includes(tag)
-          return html`
-            <button class="tag-toggle" aria-pressed=${on} @click=${() => this.toggleTag(tag)}>
-              <film-tag variant=${on ? 'accent' : 'neutral'}>#${tag} <span class="count">${count}</span></film-tag>
-            </button>
-          `
-        })}
+      <film-stack space="s-2">
+        ${crumbs}
+        <film-cluster justify="space-between" align="baseline" space="s0">
+          <film-heading level="1" size="s2">${title}</film-heading>
+          ${aside}
+        </film-cluster>
+      </film-stack>
+    `
+  }
+
+  // ---- shared pieces ------------------------------------------------------
+
+  /** Selected tags as removable chips, plus a type-ahead to add another. */
+  private renderTagFilter (selected: string[], apply: (tags: string[]) => void) {
+    const available = this.tags.filter(t => !selected.includes(t.tag))
+    const onAdd = (e: Event) => {
+      const box = e.target as HTMLElement & { value: string }
+      const tag = box.value
+      if (!tag) return
+      box.value = ''
+      apply([...selected, tag])
+    }
+    return html`
+      <film-cluster space="s-1" align="center" class="filter" role="group" aria-label="Tag filter">
+        ${selected.map(
+          t => html`<film-tag variant="accent" removable @film-remove=${() => apply(selected.filter(s => s !== t))}>#${t}</film-tag>`,
+        )}
+        ${available.length
+          ? html`
+              <film-combobox class="add-tag" aria-label="Filter by tag" placeholder="+ tag" @change=${onAdd}>
+                ${available.map(t => html`<film-select-option value=${t.tag}>${t.tag} (${t.count})</film-select-option>`)}
+              </film-combobox>
+            `
+          : nothing}
       </film-cluster>
     `
   }
 
-  private renderList () {
-    const current = this.detail && this.detail !== 'not-found' ? this.detail.note.id : null
-    if (!this.notes.length) {
-      return html`<film-text tone="muted">${this.query || this.selectedTags.length ? 'No matching notes.' : 'No notes yet. Create one with `memre new`.'}</film-text>`
+  /** Notes as a sortable table (a list on narrow screens). */
+  private renderNoteTable (notes: ListedNote[], caption: string) {
+    if (this.narrow) {
+      return html`
+        <film-list>
+          ${notes.map(
+            n => html`
+              <film-list-item href=${href.note(n.id)}>
+                <div class="item">
+                  <span class="item-title">${n.title}</span>
+                  ${n.snippet ? html`<span class="snippet">${unsafeHTML(n.snippet)}</span>` : nothing}
+                  <span class="meta">${n.tags.map(t => `#${t}`).join(' ')} · ${ago(n.modified)}</span>
+                </div>
+              </film-list-item>
+            `,
+          )}
+        </film-list>
+      `
     }
+    const byId = new Map(notes.map(n => [n.id, n]))
+    const columns: TableColumn[] = [
+      {
+        key: 'title',
+        label: 'Title',
+        sortable: true,
+        // Cells render inside film-table's shadow root, out of reach of this
+        // component's styles, hence the inline ones.
+        render: (_v, row) => {
+          const n = byId.get(row.id as string)!
+          return html`
+            <div style="display:flex; flex-direction:column; align-items:flex-start; gap:var(--s-4)">
+              <film-link href=${href.note(n.id)}>${n.title}</film-link>
+              ${n.snippet
+                ? html`<span style="font-size:var(--s-1); line-height:1.4; color:var(--film-color-text-muted)">${unsafeHTML(n.snippet)}</span>`
+                : nothing}
+            </div>
+          `
+        },
+      },
+      {
+        key: 'tags',
+        label: 'Tags',
+        render: (_v, row) => html`<film-cluster space="s-2">${byId.get(row.id as string)!.tags.map(tagLink)}</film-cluster>`,
+      },
+      {
+        key: 'modified',
+        label: 'Edited',
+        align: 'end',
+        sortable: true,
+        render: (_v, row) => {
+          const iso = byId.get(row.id as string)!.modified
+          return html`<time datetime=${iso} title=${dateFmt.format(new Date(iso))}>${ago(iso)}</time>`
+        },
+      },
+    ]
+    const rows: TableRow[] = notes.map(n => ({
+      id: n.id,
+      title: n.title.toLowerCase(),
+      tags: n.tags.join(' '),
+      modified: new Date(n.modified).getTime(),
+    }))
+    return html`<film-table aria-label=${caption} row-key="id" .columns=${columns} .rows=${rows}></film-table>`
+  }
+
+  // ---- pages --------------------------------------------------------------
+
+  private renderNotesIndex (q: string, tags: string[]) {
+    const notes = this.notes
+    const title = q ? html`Results for “${q}”` : 'Notes'
+    const count = notes ? html`<film-text size="s-1" tone="muted">${notes.length} ${notes.length === 1 ? 'note' : 'notes'}</film-text>` : nothing
+    let body
+    if (!notes) body = html`<film-spinner></film-spinner>`
+    else if (!notes.length) {
+      body = html`<film-text tone="muted">
+        ${q || tags.length ? 'No matching notes.' : html`No notes yet. Create one with <code>memre new</code>.`}
+      </film-text>`
+    } else body = this.renderNoteTable(notes, q ? 'Search results' : 'Notes')
     return html`
-      <film-list>
-        ${this.notes.map(
-          n => html`
-            <film-list-item href="#/note/${encodeURIComponent(n.id)}" class=${n.id === current ? 'current' : ''}>
-              <div class="item">
-                <span class="item-title">${n.title}</span>
-                ${n.snippet
-                  ? html`<span class="snippet">${unsafeHTML(n.snippet)}</span>`
-                  : html`<span class="meta">${dateFmt.format(new Date(n.modified))}</span>`}
-              </div>
-            </film-list-item>
-          `,
-        )}
-      </film-list>
+      <film-stack space="s0">
+        ${this.pageHeader(title, count)}
+        ${this.renderTagFilter(tags, next => this.navigate(href.notes(q, next)))} ${body}
+      </film-stack>
     `
   }
 
-  private renderMain () {
-    const route = this.route
-    if (route.kind === 'graph') return this.renderGraph(route.focus)
-    if (route.kind === 'missing') {
-      return html`
-        <film-alert variant="warning">
-          There's no note called <code>${route.slug}</code> yet. Create it with
-          <code>memre new ${route.slug}</code>.
-        </film-alert>
-      `
-    }
-    if (route.kind === 'home') {
-      return html`<film-center><film-text tone="muted">Pick a note, or search.</film-text></film-center>`
-    }
-    if (this.detail === 'not-found') {
-      return html`<film-alert variant="warning">That note no longer exists.</film-alert>`
-    }
-    if (!this.detail) return html`<film-spinner></film-spinner>`
-    return this.renderNote(this.detail)
+  private renderTagsIndex () {
+    const columns: TableColumn[] = [
+      { key: 'tag', label: 'Tag', sortable: true, render: v => tagLink(v as string) },
+      { key: 'count', label: 'Notes', align: 'end', sortable: true },
+    ]
+    const rows: TableRow[] = this.tags.map(t => ({ tag: t.tag, count: t.count }))
+    return html`
+      <film-stack space="s0" class="narrow-page">
+        ${this.pageHeader('Tags', html`<film-text size="s-1" tone="muted">${this.tags.length} tags</film-text>`)}
+        ${this.tags.length
+          ? html`<film-table aria-label="Tags" row-key="tag" .columns=${columns} .rows=${rows}></film-table>`
+          : html`<film-text tone="muted">No tags yet. Add <code>#tags</code> to a note or <code>tags: [...]</code> to its frontmatter.</film-text>`}
+      </film-stack>
+    `
   }
 
-  private renderNote (d: NoteDetail) {
+  private renderTagPage (tag: string) {
+    const notes = this.notes
+    // Tags that appear alongside this one, most frequent first.
+    const related = new Map<string, number>()
+    for (const n of notes ?? []) for (const t of n.tags) if (t !== tag) related.set(t, (related.get(t) ?? 0) + 1)
+    const relatedSorted = [...related].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 12)
+    const crumbs = html`
+      <film-breadcrumb label="Breadcrumb">
+        <film-breadcrumb-item href=${href.tags()}>Tags</film-breadcrumb-item>
+        <film-breadcrumb-item current>#${tag}</film-breadcrumb-item>
+      </film-breadcrumb>
+    `
+    const aside = html`
+      <film-cluster space="s0" align="baseline">
+        ${notes ? html`<film-text size="s-1" tone="muted">${notes.length} ${notes.length === 1 ? 'note' : 'notes'}</film-text>` : nothing}
+        <film-link href=${href.notes('', [tag])}>Filter notes</film-link>
+        <film-link href=${href.graph('', [tag])}>Show in graph</film-link>
+      </film-cluster>
+    `
+    return html`
+      <film-stack space="s0">
+        ${this.pageHeader(`#${tag}`, aside, crumbs)}
+        ${relatedSorted.length
+          ? html`<film-cluster space="s-1" align="center" class="related">
+              <film-text size="s-1" tone="muted">Often with</film-text>
+              ${relatedSorted.map(([t, c]) => html`<a class="tag-link" href=${href.tag(t)}><film-tag>#${t} <span class="count">${c}</span></film-tag></a>`)}
+            </film-cluster>`
+          : nothing}
+        ${!notes
+          ? html`<film-spinner></film-spinner>`
+          : notes.length
+            ? this.renderNoteTable(notes, `Notes tagged #${tag}`)
+            : html`<film-text tone="muted">No notes have this tag any more.</film-text>`}
+      </film-stack>
+    `
+  }
+
+  private renderNotePage () {
+    const d = this.detail
+    if (d === 'not-found') return html`<film-alert variant="warning">That note no longer exists.</film-alert>`
+    if (!d) return html`<film-spinner></film-spinner>`
     const editCmd = `memre edit ${d.note.slug}`
     return html`
       <article>
         <film-stack space="s1">
           <film-cluster space="s-1" align="center" justify="space-between">
-            <film-cluster space="s-2" align="center">
-              ${d.note.tags.map(t => html`<film-tag>#${t}</film-tag>`)}
-            </film-cluster>
+            <film-breadcrumb label="Breadcrumb">
+              <film-breadcrumb-item href=${href.notes()}>Notes</film-breadcrumb-item>
+              <film-breadcrumb-item current>${d.note.title}</film-breadcrumb-item>
+            </film-breadcrumb>
             <film-cluster space="s-1" align="center">
-              <film-text size="s-1" tone="muted">${dateFmt.format(new Date(d.note.modified))}</film-text>
+              <film-text size="s-1" tone="muted"><time datetime=${d.note.modified}>${dateFmt.format(new Date(d.note.modified))}</time></film-text>
               <film-copy-button value=${editCmd} label="Copy edit command" title=${editCmd}></film-copy-button>
             </film-cluster>
           </film-cluster>
+          ${d.note.tags.length ? html`<film-cluster space="s-2" align="center">${d.note.tags.map(tagLink)}</film-cluster>` : nothing}
 
           <film-prose class="prose">${unsafeHTML(d.html)}</film-prose>
 
-          ${this.renderRefs('Links to', d.links.map(l => l.note ?? l.slug))}
-          ${this.renderRefs('Linked from', d.backlinks)}
+          ${this.renderRefs('Links to', d.links.map(l => l.note ?? l.slug))} ${this.renderRefs('Linked from', d.backlinks)}
           ${this.renderSimilar(d)}
 
           <film-text size="s-1" tone="muted" class="path">${d.note.path}</film-text>
@@ -324,59 +457,23 @@ export class MemreApp extends LitElement {
       <film-stack space="s-1" class="refs">
         <film-cluster justify="space-between" align="baseline">
           <film-heading level="2" size="s0">Similar notes</film-heading>
-          <film-link href="#/graph/${encodeURIComponent(d.note.id)}">Show in graph</film-link>
+          <film-link href=${href.graph(d.note.id)}>Show in graph</film-link>
         </film-cluster>
         ${d.similar.length
           ? html`<ol class="similar">
-              ${d.similar.map((s: Similar) => html`
-                <li>
-                  <span class="score" title="text ${score(s.text)} · tags ${score(s.tags)}">${score(s.score)}</span>
-                  <span>
-                    <film-link href=${noteHref(s.note.id)}>${s.note.title}</film-link>
-                    <span class="why">${why(s)}</span>
-                  </span>
-                </li>
-              `)}
+              ${d.similar.map(
+                (s: Similar) => html`
+                  <li>
+                    <span class="score" title="text ${score(s.text)} · tags ${score(s.tags)}">${score(s.score)}</span>
+                    <span>
+                      <film-link href=${href.note(s.note.id)}>${s.note.title}</film-link>
+                      <span class="why">${why(s)}</span>
+                    </span>
+                  </li>
+                `,
+              )}
             </ol>`
           : html`<film-text size="s-1" tone="muted">Nothing similar enough yet.</film-text>`}
-      </film-stack>
-    `
-  }
-
-  private renderGraph (focus: string) {
-    const g = this.graph
-    if (!g) return html`<film-spinner></film-spinner>`
-    const titles = new Map(g.nodes.map(n => [n.id, n.title]))
-    const noteCell = (v: unknown) => html`<film-link href=${noteHref(v as string)}>${titles.get(v as string)}</film-link>`
-    const columns: TableColumn[] = [
-      { key: 'a', label: 'Note', render: noteCell },
-      { key: 'b', label: 'Note', render: noteCell },
-      { key: 'score', label: 'Score', align: 'end', sortable: true, render: v => score(v as number) },
-      { key: 'why', label: 'Why' },
-    ]
-    const rows: TableRow[] = g.edges
-      .filter(e => !focus || e.source === focus || e.target === focus)
-      .map(e => ({ a: e.source, b: e.target, score: e.score, why: why(e) }))
-    const focusTitle = focus ? titles.get(focus) : undefined
-    return html`
-      <film-stack space="s0">
-        <film-cluster justify="space-between" align="baseline">
-          <film-heading level="1" size="s2">Graph</film-heading>
-          <film-text size="s-1" tone="muted">
-            ${g.nodes.length} notes · ${g.edges.length} connections${this.selectedTags.length ? ` · tagged ${this.selectedTags.map(t => `#${t}`).join(' ')}` : ''}
-          </film-text>
-        </film-cluster>
-        ${focusTitle
-          ? html`<film-text size="s-1">Centred on <film-link href=${noteHref(focus)}>${focusTitle}</film-link> · <film-link href="#/graph">clear</film-link></film-text>`
-          : nothing}
-        <memre-graph
-          .data=${g}
-          focus-id=${focus}
-          @memre-open=${(e: CustomEvent<{ id: string }>) => (location.hash = noteHref(e.detail.id))}
-        ></memre-graph>
-        <film-details summary=${focusTitle ? `Connections of “${focusTitle}” as a table (${rows.length})` : `All connections as a table (${rows.length})`}>
-          <film-table caption="Connections" .columns=${columns} .rows=${rows}></film-table>
-        </film-details>
       </film-stack>
     `
   }
@@ -390,10 +487,55 @@ export class MemreApp extends LitElement {
         <film-cluster space="s-1">
           ${refs.map(r =>
             typeof r === 'string'
-              ? html`<film-link href="#/missing/${encodeURIComponent(r)}"><s>${r}</s></film-link>`
-              : html`<film-link href="#/note/${encodeURIComponent(r.id)}">${r.title}</film-link>`,
+              ? html`<film-link href=${href.missing(r)}><s>${r}</s></film-link>`
+              : html`<film-link href=${href.note(r.id)}>${r.title}</film-link>`,
           )}
         </film-cluster>
+      </film-stack>
+    `
+  }
+
+  private renderGraph (focus: string, tags: string[]) {
+    const g = this.graph
+    const filter = this.renderTagFilter(tags, next => this.navigate(href.graph(focus, next)))
+    if (!g) return html`<film-stack space="s0">${this.pageHeader('Graph')} ${filter}<film-spinner></film-spinner></film-stack>`
+    const titles = new Map(g.nodes.map(n => [n.id, n.title]))
+    const noteCell = (v: unknown) => html`<film-link href=${href.note(v as string)}>${titles.get(v as string)}</film-link>`
+    const columns: TableColumn[] = [
+      { key: 'a', label: 'Note', render: noteCell },
+      { key: 'b', label: 'Note', render: noteCell },
+      { key: 'score', label: 'Score', align: 'end', sortable: true, render: v => score(v as number) },
+      { key: 'why', label: 'Why' },
+    ]
+    const rows: TableRow[] = g.edges
+      .filter(e => !focus || e.source === focus || e.target === focus)
+      .map(e => ({ a: e.source, b: e.target, score: e.score, why: why(e) }))
+    const focusTitle = focus ? titles.get(focus) : undefined
+    return html`
+      <film-stack space="s0">
+        ${this.pageHeader(
+          'Graph',
+          html`<film-text size="s-1" tone="muted">${g.nodes.length} notes · ${g.edges.length} connections</film-text>`,
+        )}
+        <film-cluster space="s0" align="center" justify="space-between">
+          ${filter}
+          ${focusTitle
+            ? html`<film-text size="s-1">
+                Centred on <film-link href=${href.note(focus)}>${focusTitle}</film-link> ·
+                <film-link href=${href.graph('', tags)}>clear</film-link>
+              </film-text>`
+            : nothing}
+        </film-cluster>
+        <memre-graph
+          .data=${g}
+          focus-id=${focus}
+          @memre-open=${(e: CustomEvent<{ id: string }>) => this.navigate(href.note(e.detail.id))}
+        ></memre-graph>
+        <film-details
+          summary=${focusTitle ? `Connections of “${focusTitle}” as a table (${rows.length})` : `All connections as a table (${rows.length})`}
+        >
+          <film-table caption="Connections" .columns=${columns} .rows=${rows}></film-table>
+        </film-details>
       </film-stack>
     `
   }
@@ -401,44 +543,73 @@ export class MemreApp extends LitElement {
   static styles = css`
     :host {
       display: block;
-      height: 100%;
+      min-height: 100dvh;
     }
-    film-split-panel {
-      height: 100%;
-    }
-    .pane {
-      box-sizing: border-box;
-      height: 100%;
-      overflow: auto;
-      padding: var(--s1);
-    }
-    .sidebar {
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      padding: var(--s-1) var(--s1);
       background: var(--film-color-surface);
+      border-block-end: var(--border-thin) solid var(--film-color-border);
     }
+    .topbar-start {
+      flex: 1 1 24rem;
+    }
+    .brand {
+      font-weight: 700;
+      font-size: var(--s1);
+      color: var(--film-color-text);
+      text-decoration: none;
+    }
+    .search {
+      flex: 1 1 16rem;
+      max-inline-size: 32rem;
+    }
+    nav film-link[aria-current='page'] {
+      font-weight: 700;
+      text-decoration: underline;
+      text-underline-offset: 0.3em;
+    }
+
     main {
-      padding-inline: var(--s2);
+      box-sizing: border-box;
+      max-inline-size: 72rem;
+      margin-inline: auto;
+      padding: var(--s1) var(--s2) var(--s3);
     }
     @media (max-width: 48rem) {
+      /* The bar wraps to three rows on phones; let it scroll away. */
+      .topbar {
+        position: static;
+        padding-inline: var(--s0);
+      }
       main {
         padding-inline: var(--s0);
       }
     }
-    film-copy-button {
-      font-size: var(--s-1);
+    .narrow-page {
+      max-inline-size: 36rem;
     }
 
-    .tag-toggle {
-      all: unset;
-      cursor: pointer;
+    .filter .add-tag {
+      inline-size: 12rem;
+    }
+    .tag-link {
+      text-decoration: none;
       border-radius: var(--s-3);
     }
-    .tag-toggle:focus-visible {
+    .tag-link:focus-visible {
       outline: 2px solid var(--film-color-focus);
       outline-offset: 2px;
     }
     .count {
       opacity: 0.6;
       font-size: 0.85em;
+    }
+    .related {
+      padding-block-end: var(--s-2);
     }
 
     .item {
@@ -450,9 +621,6 @@ export class MemreApp extends LitElement {
     .item-title {
       font-weight: 600;
     }
-    .current .item-title {
-      color: var(--film-color-primary);
-    }
     .snippet,
     .meta {
       font-size: var(--s-1);
@@ -461,9 +629,16 @@ export class MemreApp extends LitElement {
     .snippet b {
       color: var(--film-color-text);
     }
+    time {
+      white-space: nowrap;
+    }
+    film-copy-button {
+      font-size: var(--s-1);
+    }
 
     article {
       max-inline-size: 75ch;
+      margin-inline: auto;
     }
     /* One step below film-prose's default (--s4) for the note title. */
     .prose h1 {
@@ -505,9 +680,6 @@ export class MemreApp extends LitElement {
     .path {
       overflow-wrap: anywhere;
     }
-    nav film-link[aria-current='page'] {
-      font-weight: 700;
-    }
     .similar {
       margin: 0;
       padding: 0;
@@ -533,7 +705,7 @@ export class MemreApp extends LitElement {
       color: var(--film-color-text-muted);
     }
     memre-graph {
-      height: max(20rem, calc(100dvh - 12rem));
+      height: max(20rem, calc(100dvh - 16rem));
     }
   `
 }
