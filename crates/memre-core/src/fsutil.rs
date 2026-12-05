@@ -94,6 +94,35 @@ pub fn write_atomic_like(path: &Path, contents: &[u8], model: &Path) -> Result<(
     result.with_context(|| format!("writing {}", path.display()))
 }
 
+/// The oldest timestamp the filesystem has for `path`: its creation time
+/// when known (and earlier), else its modification time.
+pub fn earliest_time(path: &Path) -> Option<std::time::SystemTime> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some(match meta.created() {
+        Ok(created) if created < modified => created,
+        _ => modified,
+    })
+}
+
+/// The modification time of `path` (without following a symlink).
+pub fn modified_time(path: &Path) -> Option<std::time::SystemTime> {
+    fs::symlink_metadata(path).ok()?.modified().ok()
+}
+
+/// Put back a regular file's modification time, after a write that
+/// shouldn't count as an edit (memre adding an `id`).
+pub fn set_modified_time(path: &Path, time: std::time::SystemTime) -> Result<()> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW).open(path)
+    };
+    #[cfg(not(unix))]
+    let file = OpenOptions::new().write(true).open(path);
+    file.and_then(|f| f.set_modified(time)).with_context(|| format!("setting the time of {}", path.display()))
+}
+
 /// Create a new file; fails if anything (even a dangling symlink) is there.
 pub fn write_new(path: &Path, contents: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()

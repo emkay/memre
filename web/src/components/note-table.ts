@@ -2,7 +2,7 @@ import { LitElement, css, html, nothing } from 'lit'
 import { unsafeHTML } from 'lit/directives/unsafe-html.js'
 import type { TableColumn, TableRow } from '@mk/film/data/table'
 import type { ListedNote } from '../api.ts'
-import { ago, dateFmt } from '../format.ts'
+import { ago, dateFmt, day } from '../format.ts'
 import { href } from '../routes.ts'
 import { pageStyles, tagLink } from '../ui.ts'
 
@@ -55,7 +55,9 @@ export class NoteTable extends LitElement {
               <div class="item">
                 <span class="item-title">${n.title}</span>
                 ${n.snippet ? html`<span class="snippet">${unsafeHTML(n.snippet)}</span>` : nothing}
-                <span class="meta">${n.tags.map(t => `#${t}`).join(' ')} · ${ago(n.modified)}</span>
+                <span class="meta">
+                  ${[n.tags.map(t => `#${t}`).join(' '), n.created && `created ${day(n.created)}`, `updated ${ago(n.modified)}`].filter(Boolean).join(' · ')}
+                </span>
               </div>
             </film-list-item>
           `,
@@ -92,8 +94,20 @@ export class NoteTable extends LitElement {
         render: (_v, row) => html`<film-cluster space="s-2">${note(row).tags.map(t => tagLink(t))}</film-cluster>`,
       },
       {
+        key: 'created',
+        label: 'Created',
+        align: 'end',
+        sortable: true,
+        render: (_v, row) => {
+          const iso = note(row).created
+          return iso
+            ? html`<time style="white-space:nowrap" datetime=${iso} title=${dateFmt.format(new Date(iso))}>${day(iso)}</time>`
+            : html`<span style="color:var(--film-color-text-muted)">—</span>`
+        },
+      },
+      {
         key: 'modified',
-        label: 'Edited',
+        label: 'Updated',
         align: 'end',
         sortable: true,
         render: (_v, row) => {
@@ -107,6 +121,8 @@ export class NoteTable extends LitElement {
       id: n.id,
       title: n.title.toLowerCase(),
       tags: n.tags.join(' '),
+      // Unknown creation dates sort as oldest.
+      created: n.created ? new Date(n.created).getTime() : 0,
       modified: new Date(n.modified).getTime(),
     }))
     return html`<film-table aria-label=${this.label} row-key="id" .columns=${columns} .rows=${rows}></film-table>`

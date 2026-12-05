@@ -1,6 +1,6 @@
 use crate::slug::{normalize_tag, slugify, split_tag_list};
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -138,7 +138,28 @@ pub struct Note {
     pub body: String,
     /// Body text with markup stripped, for indexing.
     pub plain_text: String,
+    /// Last change to the file (its modification time). memre's own
+    /// housekeeping, like adding an `id`, leaves it alone.
     pub modified: DateTime<Utc>,
+    /// When the note was written: frontmatter `created`, if it's a date.
+    pub created: Option<DateTime<Utc>>,
+}
+
+/// Read a `created:` value: an RFC 3339 timestamp (`2026-12-05T17:20:58Z`),
+/// or a date (`2024-01-31`) or date and time without a zone, which mean
+/// *local* time, as a person writing them by hand would. Anything else is
+/// `None`.
+pub fn parse_date(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim();
+    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
+        return Some(t.with_timezone(&Utc));
+    }
+    let naive = ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"]
+        .iter()
+        .find_map(|f| NaiveDateTime::parse_from_str(s, f).ok())
+        .or_else(|| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok().map(|d| d.and_hms_opt(0, 0, 0).unwrap()))?;
+    // `earliest` resolves a clock change (an hour that happens twice).
+    Local.from_local_datetime(&naive).earliest().map(|t| t.with_timezone(&Utc))
 }
 
 pub const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES
@@ -313,7 +334,9 @@ impl Note {
             body: body.to_string(),
             plain_text: String::new(),
             modified,
+            created: None,
         };
+        note.created = note.frontmatter.created.as_deref().and_then(parse_date);
         match NoteKind::from_path(path) {
             Some(NoteKind::Recipe) => note.read_recipe(text),
             _ => note.read_markdown(),
@@ -374,6 +397,14 @@ impl Note {
         self.raw_frontmatter = set_yaml_key(&self.raw_frontmatter, "title", Some(&Value::String(title.into())), false)?;
         self.frontmatter.title = Some(title.to_string());
         self.title = title.to_string();
+        Ok(())
+    }
+
+    pub fn set_created(&mut self, created: DateTime<Utc>) -> Result<()> {
+        let text = created.to_rfc3339_opts(SecondsFormat::Secs, true);
+        self.raw_frontmatter = set_yaml_key(&self.raw_frontmatter, "created", Some(&Value::String(text.clone())), false)?;
+        self.frontmatter.created = Some(text);
+        self.created = Some(created);
         Ok(())
     }
 
@@ -496,6 +527,32 @@ mod tests {
         assert_eq!(n.frontmatter.aliases, vec!["7"]);
         let n = parse("---\ntags: 2024\n---\n");
         assert_eq!(n.tags, vec!["2024"]);
+    }
+
+    #[test]
+    fn created_dates_in_several_forms() {
+        let at = |s: &str| parse_date(s).map(|d| d.to_rfc3339_opts(SecondsFormat::Secs, true));
+        assert_eq!(at("2026-12-05T17:20:58Z").as_deref(), Some("2026-12-05T17:20:58Z"));
+        assert_eq!(at("2026-12-05T09:20:58-08:00").as_deref(), Some("2026-12-05T17:20:58Z"));
+        // No zone: local time, so a hand-written date stays that calendar day here.
+        let local = |s: &str| parse_date(s).map(|d| d.with_timezone(&Local).naive_local().to_string());
+        assert_eq!(local("2026-12-05 17:20:58").as_deref(), Some("2026-12-05 17:20:58"));
+        assert_eq!(local("2026-12-05T17:20").as_deref(), Some("2026-12-05 17:20:00"));
+        assert_eq!(local(" 2024-01-31 ").as_deref(), Some("2024-01-31 00:00:00"));
+        for bad in ["", "yesterday", "2024-13-40", "31/01/2024"] {
+            assert_eq!(at(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn created_comes_from_frontmatter_and_can_be_set() {
+        let n = parse("---\ncreated: 2024-01-31\n---\n# T\n");
+        assert_eq!(n.created.unwrap().with_timezone(&Local).date_naive().to_string(), "2024-01-31");
+        // Unreadable dates don't break the note.
+        assert!(parse("---\ncreated: someday\n---\n# T\n").created.is_none());
+        let mut n = parse("---\nid: X\n---\n# T\n");
+        n.set_created(parse_date("2025-03-01T12:00:00Z").unwrap()).unwrap();
+        assert_eq!(n.to_file_string(), "---\nid: X\ncreated: 2025-03-01T12:00:00Z\n---\n# T\n");
     }
 
     #[test]

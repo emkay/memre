@@ -1,6 +1,18 @@
 // Small formatting helpers shared by the pages.
 
 export const dateFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+const dayFmt = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' })
+
+/** "5 Dec 2026": a creation date, where the time of day doesn't matter. */
+export const day = (iso: string) => dayFmt.format(new Date(iso))
+
+/** "Created 5 Dec 2026 · Updated 2 hours ago"; "Created" only when known. */
+export function datesLine (note: { created: string | null; modified: string }, now = Date.now()): string {
+  const parts = []
+  if (note.created) parts.push(`Created ${day(note.created)}`)
+  parts.push(`Updated ${ago(note.modified, now)}`)
+  return parts.join(' · ')
+}
 
 const relFmt = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' })
 const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
@@ -12,11 +24,12 @@ const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
   ['minute', 60],
 ]
 
-/** "3 days ago", "last week", "now". */
-export function ago (iso: string): string {
-  const secs = (new Date(iso).getTime() - Date.now()) / 1000
+/** "3 days ago", "last year", "now". Rounds toward now, so 18 months is
+ *  "last year", not "2 years ago". */
+export function ago (iso: string, now = Date.now()): string {
+  const secs = (new Date(iso).getTime() - now) / 1000
   for (const [unit, size] of UNITS) {
-    if (Math.abs(secs) >= size) return relFmt.format(Math.round(secs / size), unit)
+    if (Math.abs(secs) >= size) return relFmt.format(Math.trunc(secs / size), unit)
   }
   return relFmt.format(0, 'second')
 }

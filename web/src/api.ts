@@ -6,7 +6,10 @@ export interface NoteSummary {
   slug: string
   title: string
   tags: string[]
+  /** Last change to the file. */
   modified: string
+  /** When the note was written (frontmatter `created`), if known. */
+  created: string | null
   path: string
 }
 

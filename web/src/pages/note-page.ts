@@ -1,7 +1,7 @@
 import { LitElement, css, html, nothing } from 'lit'
 import { unsafeHTML } from 'lit/directives/unsafe-html.js'
 import { getNote, type NoteDetail, type NoteSummary } from '../api.ts'
-import { dateFmt, score, why } from '../format.ts'
+import { dateFmt, datesLine, score, why } from '../format.ts'
 import { Loader } from '../loader.ts'
 import { href } from '../routes.ts'
 import { editCommand } from '../shell.ts'
@@ -51,7 +51,11 @@ export class NotePage extends LitElement {
               <film-breadcrumb-item current>${d.note.title}</film-breadcrumb-item>
             </film-breadcrumb>
             <film-cluster space="s-1" align="center">
-              <film-text size="s-1" tone="muted"><time datetime=${d.note.modified}>${dateFmt.format(new Date(d.note.modified))}</time></film-text>
+              <film-text size="s-1" tone="muted">
+                <span
+                  title="${d.note.created ? `Created ${dateFmt.format(new Date(d.note.created))}\n` : ''}Updated ${dateFmt.format(new Date(d.note.modified))}"
+                >${datesLine(d.note)}</span>
+              </film-text>
               ${editCmd
                 ? html`<film-copy-button value=${editCmd} label="Copy edit command" title=${editCmd}></film-copy-button>`
                 : nothing}

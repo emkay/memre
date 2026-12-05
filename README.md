@@ -31,6 +31,11 @@ or [[other-note#heading]].
   slug in `aliases`, and rewrites `[[links]]` in other notes. Each note's `id`
   never changes, so the web UI's URLs survive renames.
 - Unknown frontmatter keys are preserved.
+- **Dates**: a note's *created* date is its frontmatter `created:` (a timestamp,
+  or a plain date like `2024-01-31` in local time). memre writes one when it
+  gives a note its `id`, using the file's oldest timestamp. *Updated* is the
+  file's modification time; memre's own housekeeping (adding an `id`) doesn't
+  change it.
 
 ## Recipes
 

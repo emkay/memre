@@ -19,6 +19,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 pub struct NoteSummary {
     pub id: String,
     pub kind: NoteKind,
+    /// When the note was written (frontmatter `created`), if known.
+    pub created: Option<DateTime<Utc>>,
     pub slug: String,
     pub title: String,
     pub tags: Vec<String>,
@@ -343,6 +345,7 @@ impl Vault {
         NoteSummary {
             id: note.id.clone(),
             kind: note.kind,
+            created: note.created,
             slug: note.slug.clone(),
             title: note.title.clone(),
             tags: note.tags.clone(),
@@ -535,10 +538,9 @@ impl Vault {
 
     /// Give the note at `path` a stable id if it lacks one.
     pub fn ensure_id(&mut self, path: &Path) -> Result<Option<String>> {
-        let mut note = Note::load(path)?;
+        let note = Note::load(path)?;
         if !note.has_stable_id() {
-            note.set_id(new_id())?;
-            note.save()?;
+            with_new_id(&note)?;
         }
         self.reload_path(path)
     }
@@ -619,11 +621,21 @@ impl Vault {
     }
 }
 
-/// `note` with a fresh id, saved to disk.
+/// `note` with a fresh id (and a `created` date, if it had none), saved to
+/// disk. This is housekeeping, not an edit, so the file keeps its
+/// modification time.
 fn with_new_id(note: &Note) -> Result<Note> {
     let mut note = note.clone();
+    let modified = fsutil::modified_time(&note.path);
     note.set_id(new_id())?;
+    if note.created.is_none() {
+        let earliest = fsutil::earliest_time(&note.path).map(DateTime::<Utc>::from).unwrap_or_else(Utc::now);
+        note.set_created(earliest)?;
+    }
     note.save()?;
+    if let Some(modified) = modified {
+        fsutil::set_modified_time(&note.path, modified)?;
+    }
     Ok(note)
 }
 
@@ -1036,6 +1048,48 @@ mod tests {
         assert_eq!(note.tags, vec!["capital", "economic", "marx", "books"]);
         let text = std::fs::read_to_string(&note.path).unwrap();
         assert!(text.contains("tags:\n- capital\n- economic\n- marx\n- books\n"), "{text}");
+    }
+
+    /// Giving a note an id also records when it was created, and doesn't
+    /// count as an edit.
+    #[test]
+    fn id_assignment_adds_created_and_keeps_modified_time() {
+        use std::time::{Duration, SystemTime};
+        let dir = temp_dir("created");
+        let path = dir.join("old.md");
+        std::fs::write(&path, "# Old\n").unwrap();
+        // Written long ago: the modification time is the oldest date we know.
+        let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fsutil::set_modified_time(&path, long_ago).unwrap();
+        std::fs::write(dir.join("dated.md"), "---\ncreated: 2020-01-02\n---\n# Dated\n").unwrap();
+
+        let vault = Vault::open_assigning_ids(&dir).unwrap();
+        let note = vault.resolve("old").unwrap();
+        assert!(note.has_stable_id());
+        assert_eq!(note.created, Some(DateTime::<Utc>::from(long_ago)));
+        assert_eq!(note.modified, DateTime::<Utc>::from(long_ago), "id assignment isn't an edit");
+        assert_eq!(fsutil::modified_time(&path), Some(long_ago));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("created: 2023-11-14T22:13:20Z"));
+        // An existing date is kept.
+        assert_eq!(vault.resolve("dated").unwrap().created, crate::note::parse_date("2020-01-02"));
+    }
+
+    /// The same after `memre edit` on a new hand-made file; and new notes get
+    /// a created date in the API summary.
+    #[test]
+    fn ensure_id_and_create_record_created() {
+        let dir = temp_dir("created-edit");
+        let mut vault = Vault::open_assigning_ids(&dir).unwrap();
+        let made = vault.create("Made", &[], NoteKind::Markdown).unwrap().id.clone();
+        let detail = vault.detail(&made, None).unwrap();
+        assert!(detail.note.created.is_some());
+
+        let hand = dir.join("hand.md");
+        std::fs::write(&hand, "# Hand\n").unwrap();
+        let before = fsutil::modified_time(&hand);
+        let id = vault.ensure_id(&hand).unwrap().unwrap();
+        assert!(vault.get(&id).unwrap().created.is_some());
+        assert_eq!(fsutil::modified_time(&hand), before);
     }
 
     #[test]
