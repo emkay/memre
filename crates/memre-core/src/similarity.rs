@@ -12,7 +12,7 @@
 use crate::note::Note;
 use schemars::JsonSchema;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Params {
@@ -87,8 +87,10 @@ pub fn tokenize(text: &str) -> impl Iterator<Item = String> + '_ {
         })
 }
 
-/// Sparse, L2-normalised TF-IDF vectors, one per note.
-fn tfidf(notes: &[&Note]) -> Vec<HashMap<String, f32>> {
+/// Sparse, L2-normalised TF-IDF vectors, one per note. Sorted by term so
+/// every float sum below runs in the same order and scores are identical
+/// from run to run.
+fn tfidf(notes: &[&Note]) -> Vec<BTreeMap<String, f32>> {
     let counts: Vec<HashMap<String, f32>> = notes
         .iter()
         .map(|n| {
@@ -109,7 +111,7 @@ fn tfidf(notes: &[&Note]) -> Vec<HashMap<String, f32>> {
     counts
         .iter()
         .map(|c| {
-            let mut v: HashMap<String, f32> = c
+            let mut v: BTreeMap<String, f32> = c
                 .iter()
                 // Sublinear tf; a term in every note gets idf 0 and drops out.
                 .map(|(t, &tf)| (t.clone(), (1.0 + tf.ln()) * ((1.0 + n) / (1.0 + df[t.as_str()])).ln()))
@@ -124,123 +126,158 @@ fn tfidf(notes: &[&Note]) -> Vec<HashMap<String, f32>> {
         .collect()
 }
 
-/// `resolve` maps a wikilink slug to a note id.
+/// Note indices `(i, j)` with `i < j`.
+type Pair = (usize, usize);
+
+fn pair(i: usize, j: usize) -> Pair {
+    (i.min(j), i.max(j))
+}
+
+/// Every pair from `members` (indices of notes sharing something).
+fn pairs_within(members: &[usize]) -> impl Iterator<Item = Pair> + '_ {
+    members.iter().enumerate().flat_map(move |(x, &i)| members[x + 1..].iter().map(move |&j| pair(i, j)))
+}
+
+/// Build the graph. `resolve` maps a wikilink slug to a note id.
 pub fn build(notes: &[&Note], resolve: impl Fn(&str) -> Option<String>, params: Params) -> Graph {
-    let n = notes.len();
-    if n < 2 {
+    if notes.len() < 2 {
         return Graph::default();
     }
+    let text = text_scores(notes);
+    let tags = TagWeights::new(notes);
+    let linked = linked_pairs(notes, resolve);
 
-    // Text: accumulate dot products through an inverted index, so only pairs
-    // sharing at least one term are visited.
-    let vectors = tfidf(notes);
-    let mut postings: HashMap<&str, Vec<(usize, f32)>> = HashMap::new();
-    for (i, v) in vectors.iter().enumerate() {
-        for (t, &w) in v {
-            postings.entry(t).or_default().push((i, w));
-        }
-    }
-    let mut text: HashMap<(usize, usize), f32> = HashMap::new();
-    for list in postings.values() {
-        for (x, &(i, wi)) in list.iter().enumerate() {
-            for &(j, wj) in &list[x + 1..] {
-                *text.entry((i.min(j), i.max(j))).or_default() += wi * wj;
-            }
-        }
-    }
-
-    // Tags.
-    let mut tag_df: HashMap<&str, f32> = HashMap::new();
-    for note in notes {
-        for t in &note.tags {
-            *tag_df.entry(t).or_default() += 1.0;
-        }
-    }
-    let tag_weight = |t: &str| (1.0 + n as f32 / tag_df[t]).ln();
-    let mut tag_pairs: HashSet<(usize, usize)> = HashSet::new();
-    let mut by_tag: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, note) in notes.iter().enumerate() {
-        for t in &note.tags {
-            by_tag.entry(t).or_default().push(i);
-        }
-    }
-    for members in by_tag.values() {
-        for (x, &i) in members.iter().enumerate() {
-            for &j in &members[x + 1..] {
-                tag_pairs.insert((i.min(j), i.max(j)));
-            }
-        }
-    }
-
-    // Links, either direction.
-    let index: HashMap<&str, usize> = notes.iter().enumerate().map(|(i, n)| (n.id.as_str(), i)).collect();
-    let mut linked: HashSet<(usize, usize)> = HashSet::new();
-    for (i, note) in notes.iter().enumerate() {
-        for slug in &note.links {
-            if let Some(j) = resolve(slug).and_then(|id| index.get(id.as_str()).copied())
-                && i != j
-            {
-                linked.insert((i.min(j), i.max(j)));
-            }
-        }
-    }
-
-    let pairs: HashSet<(usize, usize)> =
-        text.keys().copied().chain(tag_pairs.iter().copied()).chain(linked.iter().copied()).collect();
-    let mut candidates: Vec<Edge> = pairs
+    // Score every pair that shares a term, a tag or a link.
+    let candidates: HashSet<Pair> = text.keys().copied().chain(tags.pairs()).chain(linked.iter().copied()).collect();
+    let mut edges: Vec<Edge> = candidates
         .into_iter()
-        .filter_map(|(i, j)| {
-            let (a, b) = (notes[i], notes[j]);
-            let text = text.get(&(i, j)).copied().unwrap_or(0.0).min(1.0);
-            let shared: Vec<String> = a.tags.iter().filter(|t| b.tags.contains(t)).cloned().collect();
-            let union: f32 = a.tags.iter().chain(b.tags.iter().filter(|t| !a.tags.contains(t))).map(|t| tag_weight(t)).sum();
-            // (An empty f32 sum is -0.0, hence the max.)
-            let tags = if union > 0.0 { (shared.iter().map(|t| tag_weight(t)).sum::<f32>() / union).max(0.0) } else { 0.0 };
-            let is_linked = linked.contains(&(i, j));
-            // Tags say nothing about a pair where neither note has any, so
-            // don't let their absence drag the score down.
-            let mut score = if a.tags.is_empty() && b.tags.is_empty() {
-                text
-            } else {
-                params.text_weight * text + params.tag_weight * tags
-            };
-            if is_linked {
-                score = (score + params.link_bonus).min(1.0);
-            }
-            (score >= params.min_score).then(|| Edge {
-                source: a.id.clone(),
-                target: b.id.clone(),
-                score,
-                text,
-                tags,
-                linked: is_linked,
-                shared_tags: shared,
-            })
-        })
+        .map(|(i, j)| score_pair(notes[i], notes[j], text.get(&(i, j)).copied().unwrap_or(0.0), &tags, linked.contains(&(i, j)), params))
+        .filter(|e| e.score >= params.min_score)
         .collect();
-    candidates.sort_by(|x, y| y.score.total_cmp(&x.score).then_with(|| (&x.source, &x.target).cmp(&(&y.source, &y.target))));
+    edges.sort_by(|x, y| y.score.total_cmp(&x.score).then_with(|| (&x.source, &x.target).cmp(&(&y.source, &y.target))));
 
-    // Keep an edge if it's among either endpoint's top `max_neighbors`.
-    // Explicit links are always kept.
-    let mut rank: HashMap<&str, usize> = HashMap::new();
-    let mut keep = vec![false; candidates.len()];
-    for (k, e) in candidates.iter().enumerate() {
-        let ra = rank.entry(&e.source).or_default();
-        let a_ok = *ra < params.max_neighbors;
-        *ra += 1;
-        let rb = rank.entry(&e.target).or_default();
-        let b_ok = *rb < params.max_neighbors;
-        *rb += 1;
-        keep[k] = a_ok || b_ok || e.linked;
-    }
-
-    let edges: Vec<Edge> = candidates.into_iter().zip(keep).filter_map(|(e, k)| k.then_some(e)).collect();
+    let edges = prune(edges, params.max_neighbors);
     let mut neighbors: HashMap<String, Vec<usize>> = HashMap::new();
     for (k, e) in edges.iter().enumerate() {
         neighbors.entry(e.source.clone()).or_default().push(k);
         neighbors.entry(e.target.clone()).or_default().push(k);
     }
     Graph { edges, neighbors }
+}
+
+/// TF-IDF cosine for every pair sharing at least one term, accumulated
+/// through an inverted index so unrelated pairs are never visited.
+fn text_scores(notes: &[&Note]) -> HashMap<Pair, f32> {
+    let vectors = tfidf(notes);
+    let mut postings: BTreeMap<&str, Vec<(usize, f32)>> = BTreeMap::new();
+    for (i, v) in vectors.iter().enumerate() {
+        for (term, &w) in v {
+            postings.entry(term).or_default().push((i, w));
+        }
+    }
+    let mut scores: HashMap<Pair, f32> = HashMap::new();
+    for list in postings.values() {
+        for (x, &(i, wi)) in list.iter().enumerate() {
+            for &(j, wj) in &list[x + 1..] {
+                *scores.entry(pair(i, j)).or_default() += wi * wj;
+            }
+        }
+    }
+    scores
+}
+
+/// Tag rarity across the notes: a tag on few notes weighs more.
+struct TagWeights<'a> {
+    notes: usize,
+    df: HashMap<&'a str, f32>,
+    members: HashMap<&'a str, Vec<usize>>,
+}
+
+impl<'a> TagWeights<'a> {
+    fn new(notes: &[&'a Note]) -> Self {
+        let mut df: HashMap<&str, f32> = HashMap::new();
+        let mut members: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, note) in notes.iter().enumerate() {
+            for tag in &note.tags {
+                *df.entry(tag).or_default() += 1.0;
+                members.entry(tag).or_default().push(i);
+            }
+        }
+        TagWeights { notes: notes.len(), df, members }
+    }
+
+    fn weight(&self, tag: &str) -> f32 {
+        (1.0 + self.notes as f32 / self.df[tag]).ln()
+    }
+
+    /// Pairs of notes sharing at least one tag.
+    fn pairs(&self) -> impl Iterator<Item = Pair> + '_ {
+        self.members.values().flat_map(|m| pairs_within(m))
+    }
+
+    /// Weighted Jaccard overlap (0..1) and the shared tags.
+    fn overlap(&self, a: &Note, b: &Note) -> (f32, Vec<String>) {
+        let shared: Vec<String> = a.tags.iter().filter(|t| b.tags.contains(t)).cloned().collect();
+        let union: f32 = a.tags.iter().chain(b.tags.iter().filter(|t| !a.tags.contains(t))).map(|t| self.weight(t)).sum();
+        if union <= 0.0 {
+            return (0.0, shared);
+        }
+        // An empty f32 sum is -0.0, hence the max.
+        let score = (shared.iter().map(|t| self.weight(t)).sum::<f32>() / union).max(0.0);
+        (score, shared)
+    }
+}
+
+/// Pairs where either note `[[links]]` to the other.
+fn linked_pairs(notes: &[&Note], resolve: impl Fn(&str) -> Option<String>) -> HashSet<Pair> {
+    let index: HashMap<&str, usize> = notes.iter().enumerate().map(|(i, n)| (n.id.as_str(), i)).collect();
+    let mut linked = HashSet::new();
+    for (i, note) in notes.iter().enumerate() {
+        for slug in &note.links {
+            if let Some(j) = resolve(slug).and_then(|id| index.get(id.as_str()).copied())
+                && i != j
+            {
+                linked.insert(pair(i, j));
+            }
+        }
+    }
+    linked
+}
+
+fn score_pair(a: &Note, b: &Note, text: f32, tags: &TagWeights, linked: bool, params: Params) -> Edge {
+    let text = text.min(1.0);
+    let (tag_score, shared_tags) = tags.overlap(a, b);
+    // Tags say nothing about a pair where neither note has any, so don't let
+    // their absence drag the score down.
+    let mut score = if a.tags.is_empty() && b.tags.is_empty() {
+        text
+    } else {
+        params.text_weight * text + params.tag_weight * tag_score
+    };
+    if linked {
+        score = (score + params.link_bonus).min(1.0);
+    }
+    Edge { source: a.id.clone(), target: b.id.clone(), score, text, tags: tag_score, linked, shared_tags }
+}
+
+/// Keep an edge if it's among either endpoint's strongest `max_neighbors`
+/// (`edges` must be sorted strongest first). Explicit links always stay.
+fn prune(edges: Vec<Edge>, max_neighbors: usize) -> Vec<Edge> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    edges
+        .into_iter()
+        .filter(|e| {
+            let mut within = |id: &str| {
+                let count = seen.entry(id.to_string()).or_default();
+                *count += 1;
+                *count <= max_neighbors
+            };
+            // Count both ends; don't short-circuit.
+            let a = within(&e.source);
+            let b = within(&e.target);
+            a || b || e.linked
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -311,6 +348,25 @@ mod tests {
         assert!(ab.linked && ab.score >= 0.3);
         assert_eq!(g.degree("a"), 1);
         assert_eq!(g.degree("c"), 0);
+    }
+
+    /// Every HashMap gets its own random seed, so two builds in one process
+    /// would differ in the last float bits if any sum depended on hash order.
+    #[test]
+    fn scores_are_identical_between_builds() {
+        // Varied vocabulary and counts, so the order floats are added in
+        // actually changes the low bits.
+        let notes: Vec<Note> = (0..30)
+            .map(|i: usize| {
+                let words: Vec<String> = (0..25).map(|k| format!("word{}", (i * 7 + k * k * 3) % 61)).collect();
+                note(&format!("n{i}"), &format!("---\ntags: [t{}, common]\n---\n{}", i % 4, words.join(" ")))
+            })
+            .collect();
+        let a = graph(&notes, Params::default());
+        let b = graph(&notes, Params::default());
+        let bits = |g: &Graph| g.edges.iter().map(|e| (e.source.clone(), e.target.clone(), e.score.to_bits(), e.text.to_bits())).collect::<Vec<_>>();
+        assert!(!a.edges.is_empty());
+        assert_eq!(bits(&a), bits(&b));
     }
 
     #[test]

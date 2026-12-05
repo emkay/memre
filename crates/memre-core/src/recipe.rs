@@ -143,134 +143,163 @@ fn minutes(m: u32) -> String {
 /// steps. `resolve` maps a referenced recipe's slug to its note id. All text
 /// is escaped here, and the result is sanitised by the caller as well.
 pub fn render_html(recipe: &Recipe, title: &str, resolve: &dyn Fn(&str) -> Option<String>) -> String {
-    let mut h = String::new();
-    let _ = writeln!(h, "<h1>{}</h1>", esc(title));
+    let mut r = Renderer { recipe, resolve, html: String::new() };
+    let _ = writeln!(r.html, "<h1>{}</h1>", esc(title));
     if let Some(description) = recipe.metadata.description() {
-        let _ = writeln!(h, "<p>{}</p>", esc(description));
+        let _ = writeln!(r.html, "<p>{}</p>", esc(description));
     }
+    r.meta();
+    r.ingredients();
+    r.cookware();
+    r.steps();
+    r.html
+}
 
-    // Servings, time and source on one line.
-    let mut meta = Vec::new();
-    if let Some(servings) = recipe.metadata.servings() {
-        meta.push(format!("Serves {}", esc(&servings.to_string())));
-    }
-    match recipe.metadata.time(PARSER.converter()) {
-        Some(RecipeTime::Total(m)) => meta.push(format!("Takes {}", minutes(m))),
-        Some(RecipeTime::Composed { prep_time, cook_time }) => {
-            if let Some(m) = prep_time {
-                meta.push(format!("Prep {}", minutes(m)));
-            }
-            if let Some(m) = cook_time {
-                meta.push(format!("Cook {}", minutes(m)));
-            }
+struct Renderer<'a> {
+    recipe: &'a Recipe,
+    resolve: &'a dyn Fn(&str) -> Option<String>,
+    html: String,
+}
+
+impl Renderer<'_> {
+    /// "Serves 4 · Prep 15 min · Cook 1 h · From example.com"
+    fn meta(&mut self) {
+        let metadata = &self.recipe.metadata;
+        let mut parts = Vec::new();
+        if let Some(servings) = metadata.servings() {
+            parts.push(format!("Serves {}", esc(&servings.to_string())));
         }
-        None => {}
-    }
-    if let Some(source) = recipe.metadata.source() {
-        // A bare URL reads better as just its host.
-        let host = source.url().map(|u| u.split("://").nth(1).unwrap_or(u).split('/').next().unwrap_or(u));
-        let name = source.name().or(host).unwrap_or_default();
-        meta.push(match source.url() {
-            Some(url) => format!("From <a href=\"{}\">{}</a>", esc(url), esc(name)),
-            None => format!("From {}", esc(name)),
-        });
-    }
-    if !meta.is_empty() {
-        let _ = writeln!(h, "<p class=\"recipe-meta\">{}</p>", meta.join(" · "));
+        match metadata.time(PARSER.converter()) {
+            Some(RecipeTime::Total(m)) => parts.push(format!("Takes {}", minutes(m))),
+            Some(RecipeTime::Composed { prep_time, cook_time }) => {
+                parts.extend(prep_time.map(|m| format!("Prep {}", minutes(m))));
+                parts.extend(cook_time.map(|m| format!("Cook {}", minutes(m))));
+            }
+            None => {}
+        }
+        if let Some(source) = metadata.source() {
+            // A bare URL reads better as just its host.
+            let host = source.url().map(|u| u.split("://").nth(1).unwrap_or(u).split('/').next().unwrap_or(u));
+            let name = source.name().or(host).unwrap_or_default();
+            parts.push(match source.url() {
+                Some(url) => format!("From <a href=\"{}\">{}</a>", esc(url), esc(name)),
+                None => format!("From {}", esc(name)),
+            });
+        }
+        if !parts.is_empty() {
+            let _ = writeln!(self.html, "<p class=\"recipe-meta\">{}</p>", parts.join(" · "));
+        }
     }
 
-    let ingredient_name = |index: usize| {
-        let ingredient = &recipe.ingredients[index];
+    /// An ingredient's name, linked when it refers to another recipe.
+    fn ingredient_name(&self, index: usize) -> String {
+        let ingredient = &self.recipe.ingredients[index];
         let name = esc(&ingredient.display_name());
-        match referenced_slug(ingredient).and_then(|slug| resolve(&slug)) {
+        match referenced_slug(ingredient).and_then(|slug| (self.resolve)(&slug)) {
             Some(id) => format!("<a href=\"#/note/{}\">{name}</a>", esc(&id)),
             None => name,
         }
-    };
+    }
 
-    // Ingredients, with repeated mentions merged.
-    let grouped: Vec<_> = recipe
-        .group_ingredients(PARSER.converter())
-        .into_iter()
-        .filter(|g| !g.ingredient.modifiers().contains(Modifiers::HIDDEN))
-        .collect();
-    if !grouped.is_empty() {
-        h.push_str("<h2>Ingredients</h2>\n<ul class=\"ingredients\">\n");
+    /// The ingredient list, with repeated mentions merged and hidden ones left out.
+    fn ingredients(&mut self) {
+        let grouped: Vec<_> = self
+            .recipe
+            .group_ingredients(PARSER.converter())
+            .into_iter()
+            .filter(|g| !g.ingredient.modifiers().contains(Modifiers::HIDDEN))
+            .collect();
+        if grouped.is_empty() {
+            return;
+        }
+        let mut list = String::from("<h2>Ingredients</h2>\n<ul class=\"ingredients\">\n");
         for g in grouped {
-            let ingredient = g.ingredient;
-            h.push_str("<li>");
+            list.push_str("<li>");
             if !g.quantity.is_empty() {
-                let _ = write!(h, "<span class=\"qty\">{}</span> ", esc(&g.quantity.to_string()));
+                let _ = write!(list, "<span class=\"qty\">{}</span> ", esc(&g.quantity.to_string()));
             }
-            h.push_str(&ingredient_name(g.index));
-            if let Some(note) = &ingredient.note {
-                let _ = write!(h, " <span class=\"note\">({})</span>", esc(note));
+            list.push_str(&self.ingredient_name(g.index));
+            if let Some(note) = &g.ingredient.note {
+                let _ = write!(list, " <span class=\"note\">({})</span>", esc(note));
             }
-            if ingredient.modifiers().contains(Modifiers::OPT) {
-                h.push_str(" <span class=\"note\">(optional)</span>");
+            if g.ingredient.modifiers().contains(Modifiers::OPT) {
+                list.push_str(" <span class=\"note\">(optional)</span>");
             }
-            h.push_str("</li>\n");
+            list.push_str("</li>\n");
         }
-        h.push_str("</ul>\n");
+        list.push_str("</ul>\n");
+        self.html.push_str(&list);
     }
 
-    let cookware: Vec<_> = recipe.cookware.iter().filter(|c| c.relation.is_definition()).collect();
-    if !cookware.is_empty() {
-        h.push_str("<h2>Cookware</h2>\n<ul class=\"cookware-list\">\n");
+    fn cookware(&mut self) {
+        let cookware: Vec<_> = self.recipe.cookware.iter().filter(|c| c.relation.is_definition()).collect();
+        if cookware.is_empty() {
+            return;
+        }
+        self.html.push_str("<h2>Cookware</h2>\n<ul class=\"cookware-list\">\n");
         for c in cookware {
-            let _ = writeln!(h, "<li>{}</li>", esc(c.display_name()));
+            let _ = writeln!(self.html, "<li>{}</li>", esc(c.display_name()));
         }
-        h.push_str("</ul>\n");
+        self.html.push_str("</ul>\n");
     }
 
-    h.push_str("<h2>Steps</h2>\n");
-    for section in &recipe.sections {
-        if let Some(name) = &section.name {
-            let _ = writeln!(h, "<h3>{}</h3>", esc(name));
-        }
-        let mut in_list = false;
-        for content in &section.content {
-            match content {
-                Content::Step(step) => {
-                    if !in_list {
-                        let _ = writeln!(h, "<ol class=\"steps\" start=\"{}\">", step.number);
-                        in_list = true;
-                    }
-                    h.push_str("<li>");
-                    for item in &step.items {
-                        match item {
-                            Item::Text { value } => h.push_str(&esc(value)),
-                            Item::Ingredient { index } => {
-                                let _ = write!(h, "<span class=\"ingredient\">{}</span>", ingredient_name(*index));
-                                if let Some(q) = &recipe.ingredients[*index].quantity {
-                                    let _ = write!(h, " <span class=\"qty\">({})</span>", esc(&q.to_string()));
-                                }
-                            }
-                            Item::Cookware { .. } => {
-                                let _ = write!(h, "<span class=\"cookware\">{}</span>", esc(&item_text(recipe, item)));
-                            }
-                            Item::Timer { .. } => {
-                                let _ = write!(h, "<span class=\"timer\">{}</span>", esc(&item_text(recipe, item)));
-                            }
-                            Item::InlineQuantity { .. } => h.push_str(&esc(&item_text(recipe, item))),
+    /// Sections of numbered steps. A text paragraph between steps closes the
+    /// list; the next list continues the numbering.
+    fn steps(&mut self) {
+        self.html.push_str("<h2>Steps</h2>\n");
+        for section in &self.recipe.sections {
+            if let Some(name) = &section.name {
+                let _ = writeln!(self.html, "<h3>{}</h3>", esc(name));
+            }
+            let mut in_list = false;
+            for content in &section.content {
+                match content {
+                    Content::Step(step) => {
+                        if !in_list {
+                            let _ = writeln!(self.html, "<ol class=\"steps\" start=\"{}\">", step.number);
+                            in_list = true;
                         }
+                        let li = self.step(&step.items);
+                        let _ = writeln!(self.html, "<li>{li}</li>");
                     }
-                    h.push_str("</li>\n");
-                }
-                Content::Text(text) => {
-                    if in_list {
-                        h.push_str("</ol>\n");
-                        in_list = false;
+                    Content::Text(text) => {
+                        if in_list {
+                            self.html.push_str("</ol>\n");
+                            in_list = false;
+                        }
+                        let _ = writeln!(self.html, "<p>{}</p>", esc(text));
                     }
-                    let _ = writeln!(h, "<p>{}</p>", esc(text));
                 }
             }
-        }
-        if in_list {
-            h.push_str("</ol>\n");
+            if in_list {
+                self.html.push_str("</ol>\n");
+            }
         }
     }
-    h
+
+    /// One step's text, with ingredients, cookware and timers marked up.
+    fn step(&self, items: &[Item]) -> String {
+        let mut out = String::new();
+        for item in items {
+            match item {
+                Item::Text { value } => out.push_str(&esc(value)),
+                Item::Ingredient { index } => {
+                    let _ = write!(out, "<span class=\"ingredient\">{}</span>", self.ingredient_name(*index));
+                    if let Some(q) = &self.recipe.ingredients[*index].quantity {
+                        let _ = write!(out, " <span class=\"qty\">({})</span>", esc(&q.to_string()));
+                    }
+                }
+                Item::Cookware { .. } => {
+                    let _ = write!(out, "<span class=\"cookware\">{}</span>", esc(&item_text(self.recipe, item)));
+                }
+                Item::Timer { .. } => {
+                    let _ = write!(out, "<span class=\"timer\">{}</span>", esc(&item_text(self.recipe, item)));
+                }
+                Item::InlineQuantity { .. } => out.push_str(&esc(&item_text(self.recipe, item))),
+            }
+        }
+        out
+    }
 }
 
 #[cfg(test)]

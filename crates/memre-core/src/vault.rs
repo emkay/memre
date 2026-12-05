@@ -122,10 +122,19 @@ pub struct Vault {
 static WIKILINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\[([^\]|#]+)(#[^\]|]*)?(\|[^\]]*)?\]\]").unwrap());
 
 impl Vault {
-    /// Load every note in `root`. With `assign_ids`, notes without an `id`
-    /// (or with a duplicate one, e.g. a copied file) get a fresh one written
-    /// to their frontmatter.
-    pub fn open(root: &Path, assign_ids: bool) -> Result<Vault> {
+    /// Load every note in `root` without changing any file. Notes without an
+    /// `id` get a temporary `~slug` one; duplicates are skipped.
+    pub fn open(root: &Path) -> Result<Vault> {
+        Vault::load(root, false)
+    }
+
+    /// Load every note in `root`, writing a fresh `id` into any note that
+    /// lacks one or shares another note's (e.g. a copied file).
+    pub fn open_assigning_ids(root: &Path) -> Result<Vault> {
+        Vault::load(root, true)
+    }
+
+    fn load(root: &Path, assign_ids: bool) -> Result<Vault> {
         std::fs::create_dir_all(root).with_context(|| format!("creating {}", root.display()))?;
         let root = root.canonicalize()?;
         let mut vault = Vault {
@@ -647,7 +656,7 @@ mod tests {
         std::fs::write(dir.join("rust-tips.md"), "# Rust tips\n\nUse #rust iterators. See [[Lit Notes]].\n").unwrap();
         std::fs::write(dir.join("lit-notes.md"), "---\ntags: [web]\n---\n# Lit notes\n\nweb components\n").unwrap();
 
-        let vault = Vault::open(&dir, true).unwrap();
+        let vault = Vault::open_assigning_ids(&dir).unwrap();
         assert_eq!(vault.len(), 2);
         let rust = vault.resolve("rust-tips").unwrap();
         assert!(rust.has_stable_id());
@@ -672,7 +681,7 @@ mod tests {
     #[test]
     fn rename_rewrites_links_and_keeps_alias() {
         let dir = temp_dir("rename");
-        let mut vault = Vault::open(&dir, true).unwrap();
+        let mut vault = Vault::open_assigning_ids(&dir).unwrap();
         let target = vault.create("Old Name", &[], NoteKind::Markdown).unwrap().id.clone();
         let other = vault.create("Other", &["x".into()], NoteKind::Markdown).unwrap().path.clone();
         let text = std::fs::read_to_string(&other).unwrap() + "See [[Old Name]] and [[old-name#sec|here]].\n";
@@ -704,7 +713,7 @@ mod tests {
             "Link [[old]] here.\n\nInline `[[old]]` code.\n\n```\n[[old]]\n```\n",
         )
         .unwrap();
-        let mut vault = Vault::open(&dir, true).unwrap();
+        let mut vault = Vault::open_assigning_ids(&dir).unwrap();
         let id = vault.resolve("old").unwrap().id.clone();
         vault.rename(&id, "New").unwrap();
         let doc = std::fs::read_to_string(dir.join("doc.md")).unwrap();
@@ -717,7 +726,7 @@ mod tests {
     #[test]
     fn rename_does_not_steal_another_notes_alias() {
         let dir = temp_dir("rename-alias");
-        let mut vault = Vault::open(&dir, true).unwrap();
+        let mut vault = Vault::open_assigning_ids(&dir).unwrap();
         let x = vault.create("Foo", &[], NoteKind::Markdown).unwrap().id.clone();
         vault.rename(&x, "Renamed").unwrap(); // X keeps alias "foo"
         let linker = vault.create("Linker", &[], NoteKind::Markdown).unwrap().path.clone();
@@ -735,7 +744,7 @@ mod tests {
     #[test]
     fn copied_note_gets_its_own_id() {
         let dir = temp_dir("copy");
-        let mut vault = Vault::open(&dir, true).unwrap();
+        let mut vault = Vault::open_assigning_ids(&dir).unwrap();
         let a = vault.create("A", &[], NoteKind::Markdown).unwrap().clone();
         let copy = dir.join("a-copy.md");
         std::fs::copy(&a.path, &copy).unwrap();
@@ -753,7 +762,7 @@ mod tests {
             std::fs::write(dir.join(format!("n{i}.md")), "# Rust rust\n\nrust rust rust rust\n").unwrap();
         }
         std::fs::write(dir.join("tagged.md"), "---\ntags: [ideas]\n---\nsome long text that mentions rust only once among many other words\n").unwrap();
-        let vault = Vault::open(&dir, true).unwrap();
+        let vault = Vault::open_assigning_ids(&dir).unwrap();
         let hits = vault.search("rust", &["ideas".into()], 2).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].note.slug, "tagged");
@@ -769,7 +778,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("menu.md"), "# Menu\n\nPasta with [[Tomato Sauce]].\n").unwrap();
-        let mut vault = Vault::open(&dir, true).unwrap();
+        let mut vault = Vault::open_assigning_ids(&dir).unwrap();
         assert_eq!(vault.len(), 2);
         let sauce = vault.resolve("tomato-sauce").unwrap().clone();
         assert_eq!(sauce.kind, NoteKind::Recipe);
@@ -815,7 +824,7 @@ mod tests {
         std::fs::write(notes.join("zz.md"), "---\nid: DUP\n---\nZ\n").unwrap();
         std::os::unix::fs::symlink("../.bashrc", notes.join("zz.md.memre-tmp")).unwrap();
 
-        let mut vault = Vault::open(&notes, true).unwrap();
+        let mut vault = Vault::open_assigning_ids(&notes).unwrap();
         vault.reload_path(&notes.join("zz.md")).unwrap();
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "ORIGINAL");
         assert!(fsutil::is_regular_file(&notes.join("hello.md")));
@@ -832,7 +841,7 @@ mod tests {
         let notes = home.join("notes");
         std::fs::create_dir_all(&notes).unwrap();
         std::os::unix::fs::symlink("../autostart.sh", notes.join("new-note.md")).unwrap();
-        let mut vault = Vault::open(&notes, true).unwrap();
+        let mut vault = Vault::open_assigning_ids(&notes).unwrap();
         let note = vault.create("New note", &[], NoteKind::Markdown).unwrap();
         assert_eq!(note.slug, "new-note-2");
         assert!(!home.join("autostart.sh").exists());
@@ -851,7 +860,7 @@ mod tests {
         std::os::unix::fs::symlink("../secret.txt", notes.join("leak.md")).unwrap();
         std::fs::write(notes.join("real.md"), "# Real\n").unwrap();
 
-        let mut vault = Vault::open(&notes, true).unwrap();
+        let mut vault = Vault::open_assigning_ids(&notes).unwrap();
         assert_eq!(vault.len(), 1);
         assert!(vault.resolve("leak").is_none());
         assert!(std::fs::symlink_metadata(notes.join("leak.md")).unwrap().file_type().is_symlink());
@@ -877,7 +886,7 @@ mod tests {
         let note = dir.join("diary.md");
         std::fs::write(&note, "# Diary\n").unwrap();
         std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let mut vault = Vault::open(&dir, true).unwrap();
+        let mut vault = Vault::open_assigning_ids(&dir).unwrap();
         assert!(std::fs::read_to_string(&note).unwrap().starts_with("---\nid: "));
         assert_eq!(std::fs::metadata(&note).unwrap().permissions().mode() & 0o777, 0o600);
         let id = vault.resolve("diary").unwrap().id.clone();
@@ -897,7 +906,7 @@ mod tests {
         std::fs::write(dir.join("huge.md"), vec![b'a'; fsutil::MAX_NOTE_BYTES as usize + 1]).unwrap();
         std::fs::write(dir.join("ok.md"), "# Ok\n").unwrap();
         let started = std::time::Instant::now();
-        let mut vault = Vault::open(&dir, true).unwrap();
+        let mut vault = Vault::open_assigning_ids(&dir).unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(vault.len(), 1);
         assert!(vault.reload_path(&dir.join("fifo.md")).is_err());
@@ -910,7 +919,7 @@ mod tests {
     #[test]
     fn rename_finishes_even_if_a_link_rewrite_fails() {
         let dir = temp_dir("rename-fail");
-        let mut vault = Vault::open(&dir, true).unwrap();
+        let mut vault = Vault::open_assigning_ids(&dir).unwrap();
         let target = vault.create("Old", &[], NoteKind::Markdown).unwrap().id.clone();
         for name in ["good", "bad"] {
             std::fs::write(dir.join(format!("{name}.md")), "See [[old]].\n").unwrap();
@@ -940,7 +949,7 @@ mod tests {
         std::fs::write(dir.join("x.md"), "---\nid: X\naliases: [tomato-sauce]\n---\n# X\n").unwrap();
         std::fs::write(dir.join("Tomato Sauce.cook"), "---\nid: SAUCE\n---\nSimmer @tomatoes{}.\n").unwrap();
         std::fs::write(dir.join("menu.md"), "---\nid: MENU\n---\n[[Tomato Sauce]]\n").unwrap();
-        let vault = Vault::open(&dir, false).unwrap();
+        let vault = Vault::open(&dir).unwrap();
         assert_eq!(vault.resolve("tomato-sauce").unwrap().id, "SAUCE");
         assert_eq!(vault.backlinks("SAUCE")[0].id, "MENU");
         assert!(vault.backlinks("X").is_empty());
@@ -957,7 +966,7 @@ mod tests {
         std::fs::write(dir.join("b.md"), "# B\n").unwrap();
         // A read-only folder: no temp file can be created for the id write.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let result = Vault::open(&dir, true);
+        let result = Vault::open_assigning_ids(&dir);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let vault = result.unwrap();
         assert_eq!(vault.len(), 2);
@@ -970,7 +979,7 @@ mod tests {
     #[test]
     fn reload_paths_applies_a_batch() {
         let dir = temp_dir("batch");
-        let mut vault = Vault::open(&dir, true).unwrap();
+        let mut vault = Vault::open_assigning_ids(&dir).unwrap();
         let gone = vault.create("Gone", &[], NoteKind::Markdown).unwrap().path.clone();
         std::fs::remove_file(&gone).unwrap();
         let new = dir.join("new.md");
@@ -989,7 +998,7 @@ mod tests {
     #[test]
     fn create_avoids_collisions() {
         let dir = temp_dir("create");
-        let mut vault = Vault::open(&dir, true).unwrap();
+        let mut vault = Vault::open_assigning_ids(&dir).unwrap();
         vault.create("Same", &[], NoteKind::Markdown).unwrap();
         let second = vault.create("Same", &[], NoteKind::Markdown).unwrap();
         assert_eq!(second.slug, "same-2");

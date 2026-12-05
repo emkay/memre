@@ -102,11 +102,16 @@ port = 7878
 ```
 crates/memre-core   parsing, index (tantivy), similarity graph, vault, rename
 crates/memre        CLI + dropshot HTTP server + file watcher
-web/                Lit + @mk/film UI (graph: d3-force on canvas), built with Vite
+web/                Lit + @mk/film UI, built with Vite
+  src/memre-app.ts    shell: top bar, routing, shared tag list, live refresh
+  src/pages/          one component per page; each loads its own data
+  src/components/     note table, tag filter
+  src/memre-graph.ts  the graph (d3-force on canvas)
 ```
 
 ```sh
-cargo nextest run                   # tests
+cargo nextest run                   # Rust tests
+(cd web && npm test)                # web tests (node --test)
 (cd web && npm install && npm run build)
 cargo run -- serve                  # serves web/dist (embedded in release builds)
 

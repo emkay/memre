@@ -191,6 +191,92 @@ pub fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
     (None, text)
 }
 
+/// Normalised (lowercase, no `#`) tags, first occurrence kept.
+fn unique_tags<'a>(tags: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags.into_iter().map(|t| normalize_tag(t)) {
+        if !tag.is_empty() && !out.contains(&tag) {
+            out.push(tag);
+        }
+    }
+    out
+}
+
+/// What one pass over a markdown body finds.
+struct MarkdownScan {
+    first_h1: Option<String>,
+    inline_tags: Vec<String>,
+    /// Slugified `[[wikilink]]` targets, in order of first appearance.
+    links: Vec<String>,
+    /// The text without markup, blocks on separate lines.
+    plain_text: String,
+}
+
+fn scan_markdown(body: &str) -> MarkdownScan {
+    let mut scan = MarkdownScan { first_h1: None, inline_tags: Vec::new(), links: Vec::new(), plain_text: String::new() };
+    let mut in_first_h1 = false;
+    let mut in_code_block = false;
+    for (event, range) in Parser::new_ext(body, MARKDOWN_OPTIONS).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Heading { level: pulldown_cmark::HeadingLevel::H1, .. }) if scan.first_h1.is_none() => {
+                in_first_h1 = true;
+                scan.first_h1 = Some(String::new());
+            }
+            Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
+            Event::Start(Tag::Link { link_type: LinkType::WikiLink { .. }, dest_url, .. }) => {
+                let target = slugify(dest_url.split('#').next().unwrap_or(""));
+                if !scan.links.contains(&target) {
+                    scan.links.push(target);
+                }
+            }
+            Event::Text(ref text) | Event::Code(ref text) => {
+                if in_first_h1 {
+                    scan.first_h1.as_mut().unwrap().push_str(text);
+                }
+                if !in_code_block && matches!(event, Event::Text(_)) {
+                    scan.inline_tags.extend(inline_tags(body, text, range));
+                }
+                scan.plain_text.push_str(text);
+            }
+            Event::SoftBreak | Event::HardBreak => scan.plain_text.push(' '),
+            // Separate blocks so words from adjacent blocks don't run together.
+            Event::End(TagEnd::CodeBlock) => {
+                in_code_block = false;
+                scan.plain_text.push('\n');
+            }
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableCell | TagEnd::BlockQuote(_)) => {
+                in_first_h1 = false;
+                scan.plain_text.push('\n');
+            }
+            _ => {}
+        }
+    }
+    scan.first_h1 = scan.first_h1.filter(|h| !h.trim().is_empty());
+    scan
+}
+
+/// `#tags` in one text event. A tag needs whitespace, `(` or the start of
+/// the body before its `#` *in the source*, so `\#x`, `**b**#x` and
+/// `&amp;#x` aren't tags; nor are hex colours.
+fn inline_tags(body: &str, text: &str, range: std::ops::Range<usize>) -> Vec<String> {
+    let source = &body[range.clone()];
+    INLINE_TAG
+        .captures_iter(text)
+        .filter(|cap| {
+            let at = cap.get(0).unwrap().start();
+            let before = if source == text {
+                body[..range.start + at].chars().last()
+            } else if at == 0 && source.starts_with('#') {
+                body[..range.start].chars().last()
+            } else {
+                text[..at].chars().last()
+            };
+            before.is_none_or(|c| c.is_whitespace() || c == '(') && !looks_like_hex_colour(&cap[1])
+        })
+        .map(|cap| cap[1].to_string())
+        .collect()
+}
+
 impl Note {
     pub fn load(path: &Path) -> Result<Note> {
         let text = crate::fsutil::read_note(path)?;
@@ -203,7 +289,6 @@ impl Note {
 
     pub fn parse(path: &Path, text: &str, modified: DateTime<Utc>) -> Result<Note> {
         let (yaml, body) = split_frontmatter(text);
-        let raw_frontmatter = yaml.unwrap_or("").to_string();
         let frontmatter: Frontmatter = match yaml {
             Some(y) if !y.trim().is_empty() => serde_yaml_ng::from_str(y)
                 .with_context(|| format!("invalid frontmatter in {}", path.display()))?,
@@ -212,150 +297,64 @@ impl Note {
         let Some(slug) = path.file_stem().and_then(|s| s.to_str()).map(str::to_string) else {
             bail!("bad note filename {}", path.display());
         };
-        if NoteKind::from_path(path) == Some(NoteKind::Recipe) {
-            return Ok(Note::parse_recipe(path, text, slug, frontmatter, raw_frontmatter, body, modified));
-        }
-
-        let mut tags: Vec<String> = Vec::new();
-        let mut push_tag = |t: &str| {
-            let t = normalize_tag(t);
-            if !t.is_empty() && !tags.contains(&t) {
-                tags.push(t);
-            }
-        };
-        frontmatter.tags.iter().for_each(|t| push_tag(t));
-
-        let mut links = Vec::new();
-        let mut plain_text = String::new();
-        let mut first_h1: Option<String> = None;
-        let mut in_h1 = false;
-        let mut in_code_block = false;
-        for (event, range) in Parser::new_ext(body, MARKDOWN_OPTIONS).into_offset_iter() {
-            match event {
-                Event::Start(Tag::Heading { level: pulldown_cmark::HeadingLevel::H1, .. })
-                    if first_h1.is_none() =>
-                {
-                    in_h1 = true;
-                    first_h1 = Some(String::new());
-                }
-                Event::Start(Tag::CodeBlock(_)) => in_code_block = true,
-                Event::End(TagEnd::CodeBlock) => {
-                    in_code_block = false;
-                    plain_text.push('\n');
-                }
-                Event::Start(Tag::Link { link_type: LinkType::WikiLink { .. }, dest_url, .. }) => {
-                    let target = slugify(dest_url.split('#').next().unwrap_or(""));
-                    if !links.contains(&target) {
-                        links.push(target);
-                    }
-                }
-                Event::Text(ref t) | Event::Code(ref t) => {
-                    if in_h1 {
-                        first_h1.as_mut().unwrap().push_str(t);
-                    }
-                    if !in_code_block && matches!(event, Event::Text(_)) {
-                        for cap in INLINE_TAG.captures_iter(t) {
-                            let at = cap.get(0).unwrap().start();
-                            // Judge the character before `#` in the source, so
-                            // `\#x`, `**b**#x` and `&amp;#x` aren't tags.
-                            let src = &body[range.clone()];
-                            let before = if src == t.as_ref() {
-                                body[..range.start + at].chars().last()
-                            } else if at == 0 && src.starts_with('#') {
-                                body[..range.start].chars().last()
-                            } else {
-                                t[..at].chars().last()
-                            };
-                            if before.is_none_or(|c| c.is_whitespace() || c == '(') && !looks_like_hex_colour(&cap[1]) {
-                                push_tag(&cap[1]);
-                            }
-                        }
-                    }
-                    plain_text.push_str(t);
-                }
-                Event::SoftBreak | Event::HardBreak => plain_text.push(' '),
-                // Separate blocks so words from adjacent blocks don't run together.
-                Event::End(
-                    TagEnd::Paragraph
-                    | TagEnd::Heading(_)
-                    | TagEnd::Item
-                    | TagEnd::TableCell
-                    | TagEnd::BlockQuote(_),
-                ) => {
-                    in_h1 = false;
-                    plain_text.push('\n');
-                }
-                _ => {}
-            }
-        }
-
-        let title = frontmatter
-            .title
-            .clone()
-            .or(first_h1.filter(|h| !h.trim().is_empty()))
-            .unwrap_or_else(|| slug.clone());
-
-        Ok(Note {
+        let mut note = Note {
             kind: NoteKind::Markdown,
             recipe: None,
             recipe_error: None,
             id: frontmatter.id.clone().unwrap_or_else(|| format!("~{slug}")),
+            title: frontmatter.title.clone().unwrap_or_default(),
             slug,
             path: path.to_path_buf(),
-            title,
-            tags,
-            links,
+            tags: Vec::new(),
+            links: Vec::new(),
             frontmatter,
-            raw_frontmatter,
+            raw_frontmatter: yaml.unwrap_or("").to_string(),
             body: body.to_string(),
-            plain_text,
+            plain_text: String::new(),
             modified,
-        })
+        };
+        match NoteKind::from_path(path) {
+            Some(NoteKind::Recipe) => note.read_recipe(text),
+            _ => note.read_markdown(),
+        }
+        if note.title.is_empty() {
+            note.title = note.slug.clone();
+        }
+        Ok(note)
     }
 
-    /// A `.cook` file. Cooklang owns `#` (cookware), so there are no inline
-    /// tags; tags come from the frontmatter plus `recipe`.
-    #[allow(clippy::too_many_arguments)]
-    fn parse_recipe(
-        path: &Path,
-        text: &str,
-        slug: String,
-        frontmatter: Frontmatter,
-        raw_frontmatter: String,
-        body: &str,
-        modified: DateTime<Utc>,
-    ) -> Note {
-        let (recipe, recipe_error) = match crate::recipe::parse(text) {
-            Ok(r) => (Some(r), None),
-            Err(e) => (None, Some(e)),
-        };
-        let mut tags: Vec<String> = Vec::new();
-        let recipe_tags = recipe.as_ref().map(crate::recipe::tags).unwrap_or_default();
-        for t in frontmatter.tags.iter().chain(&recipe_tags).map(|t| normalize_tag(t)).chain([RECIPE_TAG.to_string()]) {
-            if !t.is_empty() && !tags.contains(&t) {
-                tags.push(t);
-            }
+    /// Title, tags, links and search text from a markdown body.
+    fn read_markdown(&mut self) {
+        let scan = scan_markdown(&self.body);
+        self.tags = unique_tags(self.frontmatter.tags.iter().chain(&scan.inline_tags));
+        if self.title.is_empty() {
+            self.title = scan.first_h1.unwrap_or_default();
         }
-        let title = frontmatter
-            .title
-            .clone()
-            .or_else(|| recipe.as_ref().and_then(crate::recipe::title))
-            .unwrap_or_else(|| slug.clone());
-        Note {
-            kind: NoteKind::Recipe,
-            links: recipe.as_ref().map(crate::recipe::links).unwrap_or_default(),
-            plain_text: recipe.as_ref().map(crate::recipe::plain_text).unwrap_or_else(|| body.to_string()),
-            recipe,
-            recipe_error,
-            id: frontmatter.id.clone().unwrap_or_else(|| format!("~{slug}")),
-            slug,
-            path: path.to_path_buf(),
-            title,
-            tags,
-            frontmatter,
-            raw_frontmatter,
-            body: body.to_string(),
-            modified,
+        self.links = scan.links;
+        self.plain_text = scan.plain_text;
+    }
+
+    /// The same from a `.cook` file. Cooklang owns `#` (cookware), so there
+    /// are no inline tags; tags come from the metadata plus `recipe`.
+    fn read_recipe(&mut self, text: &str) {
+        self.kind = NoteKind::Recipe;
+        match crate::recipe::parse(text) {
+            Ok(recipe) => {
+                let recipe_tags = crate::recipe::tags(&recipe);
+                let recipe_tag = RECIPE_TAG.to_string();
+                self.tags = unique_tags(self.frontmatter.tags.iter().chain(&recipe_tags).chain([&recipe_tag]));
+                if self.title.is_empty() {
+                    self.title = crate::recipe::title(&recipe).unwrap_or_default();
+                }
+                self.links = crate::recipe::links(&recipe);
+                self.plain_text = crate::recipe::plain_text(&recipe);
+                self.recipe = Some(recipe);
+            }
+            Err(error) => {
+                self.tags = unique_tags(self.frontmatter.tags.iter().chain([&RECIPE_TAG.to_string()]));
+                self.plain_text = self.body.clone();
+                self.recipe_error = Some(error);
+            }
         }
     }
 
