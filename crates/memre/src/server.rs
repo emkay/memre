@@ -100,7 +100,16 @@ struct ListParams {
     q: Option<String>,
     /// Comma-separated tags; a note must have all of them.
     tags: Option<String>,
+    /// Defaults to all notes when listing, the best 200 when searching.
     limit: Option<usize>,
+}
+
+/// Plain listings return every note unless a limit is asked for; searches
+/// return the best 200 by default. Either way at most 10,000, at least 1.
+fn list_limit(q: Option<&str>, requested: Option<usize>) -> usize {
+    let searching = q.is_some_and(|q| !q.trim().is_empty());
+    let default = if searching { 200 } else { usize::MAX };
+    requested.unwrap_or(default).clamp(1, 10_000)
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -120,7 +129,7 @@ async fn list_notes(
     check_host(&rqctx)?;
     let p = params.into_inner();
     let tags = split_tags(p.tags.as_deref());
-    let limit = p.limit.unwrap_or(200).clamp(1, 1000);
+    let limit = list_limit(p.q.as_deref(), p.limit);
     let vault = rqctx.context().vault.read().unwrap();
     let out = match p.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
         Some(q) => vault
@@ -280,7 +289,19 @@ pub fn openapi_json() -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::host_allowed;
+    use super::{host_allowed, list_limit};
+
+    /// Code review bug 7: plain listings (the index, tag pages) aren't
+    /// silently cut at 200.
+    #[test]
+    fn listing_is_not_capped_but_search_is() {
+        assert_eq!(list_limit(None, None), 10_000);
+        assert_eq!(list_limit(Some("  "), None), 10_000);
+        assert_eq!(list_limit(Some("rust"), None), 200);
+        assert_eq!(list_limit(Some("rust"), Some(0)), 1);
+        assert_eq!(list_limit(None, Some(50)), 50);
+        assert_eq!(list_limit(None, Some(usize::MAX)), 10_000);
+    }
 
     #[test]
     fn host_allowlist() {

@@ -18,13 +18,23 @@ export function shellQuote (s: string): string {
   return `'${s.replaceAll("'", `'\\''`)}'`
 }
 
+/** `s` as a quoted positional argument; `--` first if it could pass for a flag. */
+function arg (s: string): string {
+  return s.startsWith('-') ? `-- ${shellQuote(s)}` : shellQuote(s)
+}
+
 /**
  * The command to edit a note, safe to paste into a terminal, or null if
  * there isn't one. Prefers the readable slug (quoted as needed); falls back
  * to the id when the slug contains control characters.
  */
 export function editCommand (note: { slug: string; id: string }): string | null {
-  if (!CONTROL.test(note.slug)) return `memre edit ${shellQuote(note.slug)}`
+  if (!CONTROL.test(note.slug)) return `memre edit ${arg(note.slug)}`
   if (ULID.test(note.id)) return `memre edit ${note.id}`
   return null
+}
+
+/** The command to create a note called `name`, or null if it can't be shown safely. */
+export function newCommand (name: string): string | null {
+  return CONTROL.test(name) ? null : `memre new ${arg(name)}`
 }

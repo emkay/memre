@@ -3,6 +3,7 @@ import { unsafeHTML } from 'lit/directives/unsafe-html.js'
 import './memre-graph.ts'
 import {
   NotFound,
+  SEARCH_LIMIT,
   getGraph,
   getNote,
   listNotes,
@@ -15,8 +16,8 @@ import {
   type Similar,
   type TagCount,
 } from './api.ts'
-import { href, parseRoute, section, type Route } from './routes.ts'
-import { editCommand } from './shell.ts'
+import { dataKey, href, parseRoute, section, type Route } from './routes.ts'
+import { editCommand, newCommand } from './shell.ts'
 import type { TableColumn, TableRow } from '@mk/film/data/table'
 
 const score = (n: number) => n.toFixed(2)
@@ -116,15 +117,15 @@ export class MemreApp extends LitElement {
   private onHashChange = () => {
     const prev = this.route
     this.route = parseRoute(location.hash)
-    // Clear the previous page's data so it never flashes under a new heading.
-    if (prev.kind !== this.route.kind) {
+    // A different subject: drop the old data (and recipe scaling) so it never
+    // shows under the new heading.
+    if (dataKey(prev) !== dataKey(this.route)) {
       this.notes = null
       this.detail = null
+      this.servings = null
+      window.scrollTo(0, 0)
     }
-    // Scaling belongs to one recipe.
-    if (prev.kind !== 'note' || this.route.kind !== 'note' || prev.key !== this.route.key) this.servings = null
     this.load()
-    if (prev.kind !== this.route.kind) window.scrollTo(0, 0)
   }
 
   /** Go to `target`; `replace` avoids a history entry per keystroke. */
@@ -160,24 +161,25 @@ export class MemreApp extends LitElement {
     this.abort?.abort()
     const abort = (this.abort = new AbortController())
     const { signal } = abort
+    // Each load starts clean; any failure below sets it again.
+    this.error = ''
     listTags().then(t => (this.tags = t), this.fail)
     const r = this.route
-    const done = () => (this.error = '')
     switch (r.kind) {
       case 'notes':
-        listNotes(r.q, r.tags, signal).then(n => ((this.notes = n), done()), this.fail)
+        listNotes(r.q, r.tags, signal).then(n => (this.notes = n), this.fail)
         break
       case 'tag':
-        listNotes('', [r.tag], signal).then(n => ((this.notes = n), done()), this.fail)
+        listNotes('', [r.tag], signal).then(n => (this.notes = n), this.fail)
         break
       case 'note':
         getNote(r.key, signal, this.servings ?? undefined).then(
-          d => ((this.detail = d), done()),
+          d => (this.detail = d),
           e => (e instanceof NotFound ? (this.detail = 'not-found') : this.fail(e)),
         )
         break
       case 'graph':
-        getGraph(r.tags, signal).then(g => ((this.graph = g), done()), this.fail)
+        getGraph(r.tags, signal).then(g => (this.graph = g), this.fail)
         break
     }
   }
@@ -238,12 +240,15 @@ export class MemreApp extends LitElement {
         return this.renderTagPage(r.tag)
       case 'note':
         return this.renderNotePage()
-      case 'missing':
+      case 'missing': {
+        // The slug comes from the URL, so the command is quoted like any other.
+        const cmd = newCommand(r.slug)
         return html`
           <film-alert variant="warning">
-            There's no note called <code>${r.slug}</code> yet. Create it with <code>memre new ${r.slug}</code>.
+            There's no note called <code>${r.slug}</code> yet.${cmd ? html` Create it with <code>${cmd}</code>.` : nothing}
           </film-alert>
         `
+      }
       case 'graph':
         return this.renderGraph(r.focus, r.tags)
     }
@@ -359,7 +364,12 @@ export class MemreApp extends LitElement {
   private renderNotesIndex (q: string, tags: string[]) {
     const notes = this.notes
     const title = q ? html`Results for “${q}”` : 'Notes'
-    const count = notes ? html`<film-text size="s-1" tone="muted">${notes.length} ${notes.length === 1 ? 'note' : 'notes'}</film-text>` : nothing
+    const capped = q && notes?.length === SEARCH_LIMIT
+    const count = notes
+      ? html`<film-text size="s-1" tone="muted">
+          ${capped ? `best ${SEARCH_LIMIT} matches` : `${notes.length} ${notes.length === 1 ? 'note' : 'notes'}`}
+        </film-text>`
+      : nothing
     let body
     if (!notes) body = html`<film-spinner></film-spinner>`
     else if (!notes.length) {

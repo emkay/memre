@@ -85,9 +85,15 @@ async function get<T>(url: string, signal?: AbortSignal): Promise<T> {
   return res.json() as Promise<T>
 }
 
+/** Searches return at most this many (best) matches; plain listings return every note. */
+export const SEARCH_LIMIT = 200
+
 export function listNotes(q: string, tags: string[], signal?: AbortSignal): Promise<ListedNote[]> {
   const params = new URLSearchParams()
-  if (q.trim()) params.set('q', q.trim())
+  if (q.trim()) {
+    params.set('q', q.trim())
+    params.set('limit', String(SEARCH_LIMIT))
+  }
   if (tags.length) params.set('tags', tags.join(','))
   return get(`/api/notes?${params}`, signal)
 }
