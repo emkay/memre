@@ -1,4 +1,4 @@
-use crate::slug::{normalize_tag, slugify};
+use crate::slug::{normalize_tag, slugify, split_tag_list};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use pulldown_cmark::{CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
@@ -45,13 +45,14 @@ fn opt_scalar<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Erro
     Ok(scalar_string(&Value::deserialize(d)?))
 }
 
-/// Accept `tags: [a, b]`, `tags: a, b` or `tags: a`, with any scalar values.
+/// Accept `tags: [a, b]`, `tags: a, b`, `tags: a` or a list item holding
+/// `a,b`, with any scalar values. Commas always separate entries.
 fn string_or_list<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
-    Ok(match Value::deserialize(d)? {
+    let items: Vec<String> = match Value::deserialize(d)? {
         Value::Sequence(items) => items.iter().filter_map(scalar_string).collect(),
-        Value::String(s) => s.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
         other => scalar_string(&other).into_iter().collect(),
-    })
+    };
+    Ok(split_tag_list(items.iter().map(String::as_str)))
 }
 
 /// Replace (or with `None`, remove) one top-level key in YAML text, leaving
@@ -495,6 +496,13 @@ mod tests {
         assert_eq!(n.frontmatter.aliases, vec!["7"]);
         let n = parse("---\ntags: 2024\n---\n");
         assert_eq!(n.tags, vec!["2024"]);
+    }
+
+    #[test]
+    fn comma_list_items_are_separate_tags() {
+        // What `memre new -t capital,economic,marx` used to write.
+        let n = parse("---\ntags:\n- capital,economic,marx\n---\n# Capital\n");
+        assert_eq!(n.tags, vec!["capital", "economic", "marx"]);
     }
 
     #[test]

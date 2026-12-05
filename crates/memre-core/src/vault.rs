@@ -5,7 +5,7 @@ use crate::note::{Frontmatter, MARKDOWN_OPTIONS, Note, NoteKind, split_frontmatt
 use crate::search::SearchIndex;
 use crate::similarity::{self, Edge, Graph, Params};
 use pulldown_cmark::{Event, LinkType, Parser, Tag};
-use crate::slug::{normalize_tag, slugify};
+use crate::slug::{normalize_tag, slugify, split_tag_list};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -314,12 +314,22 @@ impl Vault {
         self.notes.get(id)
     }
 
-    /// Find a note by id, slug, alias or title.
+    /// Find a note by id, slug or alias (or anything that slugifies to one,
+    /// like `Chili Con Carne`), or by its filename or path (`chili.md`,
+    /// `~/notes/Chili Con Carne.cook`), as shell completion gives. Titles
+    /// that don't match the filename are found by search, not here.
     pub fn resolve(&self, key: &str) -> Option<&Note> {
-        self.notes
-            .get(key)
-            .or_else(|| self.slugs.get(key).and_then(|id| self.notes.get(id)))
-            .or_else(|| self.slugs.get(&slugify(key)).and_then(|id| self.notes.get(id)))
+        let by_key = |k: &str| {
+            self.notes
+                .get(k)
+                .or_else(|| self.slugs.get(k).and_then(|id| self.notes.get(id)))
+                .or_else(|| self.slugs.get(&slugify(k)).and_then(|id| self.notes.get(id)))
+        };
+        by_key(key).or_else(|| {
+            let path = Path::new(key);
+            NoteKind::from_path(path)?;
+            by_key(path.file_stem()?.to_str()?)
+        })
     }
 
     fn summary(&self, note: &Note) -> NoteSummary {
@@ -495,7 +505,7 @@ impl Vault {
         let (_, path) = self.unused_path(&slugify(title), None, kind);
         let mut frontmatter = Frontmatter {
             id: Some(new_id()),
-            tags: tags.iter().map(|t| normalize_tag(t)).filter(|t| !t.is_empty()).collect(),
+            tags: split_tag_list(tags.iter().map(String::as_str)).iter().map(|t| normalize_tag(t)).collect(),
             created: Some(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
             ..Default::default()
         };
@@ -993,6 +1003,32 @@ mod tests {
         assert_eq!(vault.len(), 1);
         assert!(vault.resolve("gone").is_none());
         assert_eq!(vault.search("fresh", &[], 5).unwrap()[0].note.slug, "new");
+    }
+
+    /// `memre mv chili.md …` (what tab completion gives) finds the note.
+    #[test]
+    fn resolves_filenames_and_paths() {
+        let dir = temp_dir("resolve-file");
+        std::fs::write(dir.join("capital-vol1.md"), "---\nid: CAP\n---\n# Capital Vol I\n").unwrap();
+        std::fs::write(dir.join("Tomato Sauce.cook"), "---\nid: SAUCE\n---\nSimmer @tomatoes{}.\n").unwrap();
+        let vault = Vault::open(&dir).unwrap();
+        for key in ["capital-vol1", "capital-vol1.md", "Capital Vol1", "CAP", "./capital-vol1.md", dir.join("capital-vol1.md").to_str().unwrap()] {
+            assert_eq!(vault.resolve(key).map(|n| n.id.as_str()), Some("CAP"), "{key}");
+        }
+        assert_eq!(vault.resolve("Tomato Sauce.cook").unwrap().id, "SAUCE");
+        assert!(vault.resolve("capital-vol1.txt").is_none());
+        assert!(vault.resolve("missing.md").is_none());
+    }
+
+    /// `-t capital,economic,marx` means three tags.
+    #[test]
+    fn create_splits_comma_separated_tags() {
+        let dir = temp_dir("create-tags");
+        let mut vault = Vault::open_assigning_ids(&dir).unwrap();
+        let note = vault.create("Capital", &["capital,economic, Marx".into(), "#books".into()], NoteKind::Markdown).unwrap();
+        assert_eq!(note.tags, vec!["capital", "economic", "marx", "books"]);
+        let text = std::fs::read_to_string(&note.path).unwrap();
+        assert!(text.contains("tags:\n- capital\n- economic\n- marx\n- books\n"), "{text}");
     }
 
     #[test]
