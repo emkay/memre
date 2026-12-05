@@ -1,5 +1,6 @@
 //! The notes directory and everything derived from it.
 
+use crate::fsutil;
 use crate::note::{Frontmatter, MARKDOWN_OPTIONS, Note, NoteKind, split_frontmatter};
 use crate::search::SearchIndex;
 use crate::similarity::{self, Edge, Graph, Params};
@@ -135,6 +136,15 @@ impl Vault {
         let mut paths: Vec<PathBuf> = std::fs::read_dir(&vault.root)?
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| vault.is_note_path(p))
+            .filter(|p| {
+                // Symlinks could point anywhere (~/.ssh/id_rsa, /dev/zero), and
+                // giving one an id would copy its target into the folder.
+                let regular = fsutil::is_regular_file(p);
+                if !regular {
+                    eprintln!("memre: skipping {}: not a regular file", p.display());
+                }
+                regular
+            })
             .collect();
         paths.sort();
         for path in paths {
@@ -219,9 +229,13 @@ impl Vault {
     /// Read one file into the vault. The search index and slug map aren't
     /// updated until [`finish`](Self::finish), so batches stay cheap.
     fn load_path(&mut self, path: &Path) -> Result<Option<String>> {
-        if !path.exists() {
+        if !fsutil::path_taken(path) {
             self.forget_path(path);
             return Ok(None);
+        }
+        if !fsutil::is_regular_file(path) {
+            self.forget_path(path);
+            bail!("skipping {}: not a regular file", path.display());
         }
         let mut note = Note::load(path)?;
         if let Some(existing) = self.notes.get(&note.id)
@@ -433,9 +447,10 @@ impl Vault {
     /// share a slug.
     fn unused_path(&self, base_slug: &str, owner: Option<&str>, kind: NoteKind) -> (String, PathBuf) {
         let taken = |slug: &str| {
+            // path_taken, not exists(): a dangling symlink must count as taken.
             [NoteKind::Markdown, NoteKind::Recipe]
                 .iter()
-                .any(|k| self.root.join(format!("{slug}.{}", k.extension())).exists())
+                .any(|k| fsutil::path_taken(&self.root.join(format!("{slug}.{}", k.extension()))))
                 || self.slugs.get(slug).is_some_and(|id| Some(id.as_str()) != owner)
         };
         let mut slug = base_slug.to_string();
@@ -470,7 +485,7 @@ impl Vault {
             }
         };
         let yaml = serde_yaml_ng::to_string(&frontmatter)?;
-        std::fs::write(&path, format!("---\n{yaml}---\n{body}"))?;
+        fsutil::write_new(&path, format!("---\n{yaml}---\n{body}").as_bytes())?;
         let id = self.reload_path(&path)?.expect("just written");
         Ok(&self.notes[&id])
     }
@@ -514,7 +529,8 @@ impl Vault {
             note.set_aliases(aliases)?;
         }
         note.path = new_path.clone();
-        note.save()?;
+        // Written at the new name with the old file's permissions.
+        fsutil::write_atomic_like(&new_path, note.to_file_string().as_bytes(), &old_path)?;
         if new_path != old_path {
             std::fs::remove_file(&old_path)?;
         }
@@ -529,9 +545,9 @@ impl Vault {
                 .map(|n| n.path.clone())
                 .collect();
             for path in others {
-                let text = std::fs::read_to_string(&path)?;
+                let text = fsutil::read_note(&path)?;
                 if let Some(updated) = rewrite_links(&text, &old_key, &new_slug) {
-                    std::fs::write(&path, updated)?;
+                    fsutil::write_atomic(&path, updated.as_bytes())?;
                     rewritten.push(path.file_stem().unwrap().to_string_lossy().into_owned());
                     self.load_path(&path)?;
                 }
@@ -739,6 +755,112 @@ mod tests {
         assert!(menu.contains("[[marinara|Tomato Sauce]]"), "{menu}");
         // No slug clash across extensions.
         assert_eq!(vault.create("Marinara", &[], NoteKind::Markdown).unwrap().slug, "marinara-2");
+    }
+
+    /// Review finding 1: a planted `<note>.md.memre-tmp` symlink used to make
+    /// id assignment write the note over the symlink's target.
+    #[cfg(unix)]
+    #[test]
+    fn planted_temp_symlink_is_not_written_through() {
+        let home = temp_dir("planted");
+        let notes = home.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let victim = home.join(".bashrc");
+        std::fs::write(&victim, "ORIGINAL").unwrap();
+        std::fs::write(notes.join("hello.md"), "# Hello\n\nevil\n").unwrap();
+        std::os::unix::fs::symlink("../.bashrc", notes.join("hello.md.memre-tmp")).unwrap();
+        // The legacy name, and a duplicate-id copy for the watcher path.
+        std::fs::write(notes.join("aa.md"), "---\nid: DUP\n---\nA\n").unwrap();
+        std::fs::write(notes.join("zz.md"), "---\nid: DUP\n---\nZ\n").unwrap();
+        std::os::unix::fs::symlink("../.bashrc", notes.join("zz.md.memre-tmp")).unwrap();
+
+        let mut vault = Vault::open(&notes, true).unwrap();
+        vault.reload_path(&notes.join("zz.md")).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "ORIGINAL");
+        assert!(fsutil::is_regular_file(&notes.join("hello.md")));
+        assert!(std::fs::read_to_string(notes.join("hello.md")).unwrap().starts_with("---\nid: "));
+        assert_eq!(vault.len(), 3);
+    }
+
+    /// Review finding 1 (variant): `memre new` mustn't write through a
+    /// dangling symlink sitting at the new note's path.
+    #[cfg(unix)]
+    #[test]
+    fn create_skips_dangling_symlink() {
+        let home = temp_dir("dangling");
+        let notes = home.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::os::unix::fs::symlink("../autostart.sh", notes.join("new-note.md")).unwrap();
+        let mut vault = Vault::open(&notes, true).unwrap();
+        let note = vault.create("New note", &[], NoteKind::Markdown).unwrap();
+        assert_eq!(note.slug, "new-note-2");
+        assert!(!home.join("autostart.sh").exists());
+    }
+
+    /// Review finding 2: symlinked notes are skipped, so a secret elsewhere
+    /// is neither served nor copied into the folder; same via the watcher.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_notes_are_not_loaded() {
+        let home = temp_dir("leak");
+        let notes = home.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let secret = home.join("secret.txt");
+        std::fs::write(&secret, "SECRET").unwrap();
+        std::os::unix::fs::symlink("../secret.txt", notes.join("leak.md")).unwrap();
+        std::fs::write(notes.join("real.md"), "# Real\n").unwrap();
+
+        let mut vault = Vault::open(&notes, true).unwrap();
+        assert_eq!(vault.len(), 1);
+        assert!(vault.resolve("leak").is_none());
+        assert!(std::fs::symlink_metadata(notes.join("leak.md")).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "SECRET");
+        assert!(vault.search("SECRET", &[], 5).unwrap().is_empty());
+        assert!(vault.reload_path(&notes.join("leak.md")).is_err());
+        assert_eq!(vault.len(), 1);
+
+        // A note later replaced by a symlink drops out too.
+        let real = notes.join("real.md");
+        std::fs::remove_file(&real).unwrap();
+        std::os::unix::fs::symlink("../secret.txt", &real).unwrap();
+        assert!(vault.reload_path(&real).is_err());
+        assert!(vault.is_empty());
+    }
+
+    /// Review finding 4: rewriting a note keeps its permissions.
+    #[cfg(unix)]
+    #[test]
+    fn id_assignment_keeps_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("perms");
+        let note = dir.join("diary.md");
+        std::fs::write(&note, "# Diary\n").unwrap();
+        std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mut vault = Vault::open(&dir, true).unwrap();
+        assert!(std::fs::read_to_string(&note).unwrap().starts_with("---\nid: "));
+        assert_eq!(std::fs::metadata(&note).unwrap().permissions().mode() & 0o777, 0o600);
+        let id = vault.resolve("diary").unwrap().id.clone();
+        vault.rename(&id, "Journal").unwrap();
+        assert_eq!(std::fs::metadata(dir.join("journal.md")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// Review finding 6: special files and huge files don't hang or exhaust
+    /// memory; the rest of the folder still loads.
+    #[cfg(unix)]
+    #[test]
+    fn special_and_huge_files_are_skipped() {
+        let dir = temp_dir("special");
+        std::os::unix::fs::symlink("/dev/zero", dir.join("zero.md")).unwrap();
+        let fifo = std::ffi::CString::new(dir.join("fifo.md").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        std::fs::write(dir.join("huge.md"), vec![b'a'; fsutil::MAX_NOTE_BYTES as usize + 1]).unwrap();
+        std::fs::write(dir.join("ok.md"), "# Ok\n").unwrap();
+        let started = std::time::Instant::now();
+        let mut vault = Vault::open(&dir, true).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(vault.len(), 1);
+        assert!(vault.reload_path(&dir.join("fifo.md")).is_err());
+        assert!(vault.reload_path(&dir.join("huge.md")).is_err());
     }
 
     #[test]

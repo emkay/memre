@@ -193,8 +193,8 @@ pub fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
 
 impl Note {
     pub fn load(path: &Path) -> Result<Note> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let modified = std::fs::metadata(path)
+        let text = crate::fsutil::read_note(path)?;
+        let modified = std::fs::symlink_metadata(path)
             .and_then(|m| m.modified())
             .map(DateTime::<Utc>::from)
             .unwrap_or_else(|_| Utc::now());
@@ -392,11 +392,10 @@ impl Note {
         format!("---\n{yaml}{newline}---\n{}", self.body)
     }
 
+    /// Atomically rewrite the file, keeping its permissions (see
+    /// [`fsutil::write_atomic`](crate::fsutil::write_atomic)).
     pub fn save(&self) -> Result<()> {
-        let tmp = self.path.with_extension("md.memre-tmp");
-        std::fs::write(&tmp, self.to_file_string())?;
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
+        crate::fsutil::write_atomic(&self.path, self.to_file_string().as_bytes())
     }
 
     /// Render the body to sanitised HTML. `resolve` maps a wikilink slug to the

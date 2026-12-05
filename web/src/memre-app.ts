@@ -16,6 +16,7 @@ import {
   type TagCount,
 } from './api.ts'
 import { href, parseRoute, section, type Route } from './routes.ts'
+import { editCommand } from './shell.ts'
 import type { TableColumn, TableRow } from '@mk/film/data/table'
 
 const score = (n: number) => n.toFixed(2)
@@ -431,7 +432,8 @@ export class MemreApp extends LitElement {
     const d = this.detail
     if (d === 'not-found') return html`<film-alert variant="warning">That note no longer exists.</film-alert>`
     if (!d) return html`<film-spinner></film-spinner>`
-    const editCmd = `memre edit ${d.note.slug}`
+    // Filenames can come from anywhere: quoted so a paste can't run anything else.
+    const editCmd = editCommand(d.note)
     return html`
       <article>
         <film-stack space="s1">
@@ -442,7 +444,9 @@ export class MemreApp extends LitElement {
             </film-breadcrumb>
             <film-cluster space="s-1" align="center">
               <film-text size="s-1" tone="muted"><time datetime=${d.note.modified}>${dateFmt.format(new Date(d.note.modified))}</time></film-text>
-              <film-copy-button value=${editCmd} label="Copy edit command" title=${editCmd}></film-copy-button>
+              ${editCmd
+                ? html`<film-copy-button value=${editCmd} label="Copy edit command" title=${editCmd}></film-copy-button>`
+                : nothing}
             </film-cluster>
           </film-cluster>
           ${d.note.tags.length ? html`<film-cluster space="s-2" align="center">${d.note.tags.map(tagLink)}</film-cluster>` : nothing}

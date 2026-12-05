@@ -1596,6 +1596,7 @@ dependencies = [
  "cooklang",
  "deunicode",
  "dirs",
+ "libc",
  "pulldown-cmark",
  "regex",
  "schemars",

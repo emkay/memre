@@ -3,6 +3,7 @@
 //! rebuilt from it.
 
 pub mod config;
+pub mod fsutil;
 pub mod note;
 pub mod recipe;
 pub mod search;
