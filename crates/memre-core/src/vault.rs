@@ -188,6 +188,13 @@ impl Vault {
         Ok(vault)
     }
 
+    /// Use these graph settings instead of the defaults.
+    pub fn with_similarity(mut self, params: Params) -> Self {
+        self.params = params;
+        *self.graph.get_mut().unwrap() = None;
+        self
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

@@ -87,7 +87,7 @@ fn main() -> Result<()> {
             } else {
                 title.join(" ")
             };
-            let mut vault = Vault::open_assigning_ids(&dir)?;
+            let mut vault = open_assigning_ids(&config)?;
             let kind = if recipe { NoteKind::Recipe } else { NoteKind::Markdown };
             let path = vault.create(&title, &tags, kind)?.path.clone();
             println!("{}", path.display());
@@ -97,26 +97,26 @@ fn main() -> Result<()> {
         }
         Cmd::Edit { query } => {
             let query = query.join(" ");
-            let mut vault = Vault::open_assigning_ids(&dir)?;
+            let mut vault = open_assigning_ids(&config)?;
             let id = find(&vault, &query)?;
             let path = vault.get(&id).context("note vanished")?.path.clone();
             edit(&mut vault, &path)?;
         }
         Cmd::Ls { tags } => {
-            let vault = Vault::open(&dir)?;
+            let vault = open(&config)?;
             for n in vault.list(&tags) {
                 print_summary(&n);
             }
         }
         Cmd::Search { query, tags } => {
-            let vault = Vault::open(&dir)?;
+            let vault = open(&config)?;
             for hit in vault.search(&query.join(" "), &tags, 20)? {
                 print_summary(&hit.note);
             }
         }
         Cmd::Similar { note } => {
             let note = note.join(" ");
-            let vault = Vault::open(&dir)?;
+            let vault = open(&config)?;
             let id = find(&vault, &note)?;
             println!("{:>5}  {:>4}  {:>4}  {:<4}  note", "score", "text", "tags", "link");
             for s in vault.similar(&id) {
@@ -132,7 +132,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Tags => {
-            for t in Vault::open(&dir)?.tags() {
+            for t in open(&config)?.tags() {
                 println!("{:>5}  {}", t.count, t.tag);
             }
         }
@@ -140,7 +140,7 @@ fn main() -> Result<()> {
             if new_title.is_empty() {
                 bail!("give a new title");
             }
-            let mut vault = Vault::open_assigning_ids(&dir)?;
+            let mut vault = open_assigning_ids(&config)?;
             let id = vault.resolve(&note).with_context(|| format!("no note {note:?}"))?.id.clone();
             let r = vault.rename(&id, &new_title.join(" "))?;
             println!("{} -> {}", r.old_slug, r.new_path.display());
@@ -152,11 +152,11 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Index => {
-            let vault = Vault::open_assigning_ids(&dir)?;
+            let vault = open_assigning_ids(&config)?;
             println!("{} notes in {}", vault.len(), vault.root().display());
         }
         Cmd::Serve { port } => {
-            let vault = Arc::new(RwLock::new(Vault::open_assigning_ids(&dir)?));
+            let vault = Arc::new(RwLock::new(open_assigning_ids(&config)?));
             println!("memre: {} notes in {}", vault.read().unwrap().len(), dir.display());
             let (changes, _) = tokio::sync::broadcast::channel(64);
             watch::spawn(vault.clone(), changes.clone())?;
@@ -166,6 +166,16 @@ fn main() -> Result<()> {
         Cmd::Openapi => println!("{}", server::openapi_json()?),
     }
     Ok(())
+}
+
+/// The notes folder, read-only, with the configured graph settings.
+fn open(config: &Config) -> Result<Vault> {
+    Ok(Vault::open(&config.notes_dir)?.with_similarity(config.similarity))
+}
+
+/// The notes folder, giving id-less notes an id, with the configured graph settings.
+fn open_assigning_ids(config: &Config) -> Result<Vault> {
+    Ok(Vault::open_assigning_ids(&config.notes_dir)?.with_similarity(config.similarity))
 }
 
 fn print_summary(n: &memre_core::NoteSummary) {

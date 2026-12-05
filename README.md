@@ -69,8 +69,9 @@ Every note is a node; edges connect similar notes. An edge's score (0–1) blend
   sharing a common one (ignored when neither note has tags),
 - **links** — a bonus when either note `[[links]]` to the other.
 
-Each note keeps its strongest 8 edges scoring at least 0.15, plus all explicit
-links. Each note page lists its similar notes and why; the Graph view shows the
+Each note keeps its strongest 8 edges scoring at least 0.10, plus all explicit
+links. Tags count for more the rarer they are, so in a small folder a shared
+tag weighs less; an explicit `[[link]]` always connects two notes. Each note page lists its similar notes and why; the Graph view shows the
 whole thing (filtered by the selected tags), and `memre similar <note>` prints
 the score breakdown in the terminal.
 
@@ -96,6 +97,20 @@ port = 7878
 ```
 
 `MEMRE_DIR` or `--dir` override `notes_dir`.
+
+The graph can be tuned too; every key is optional:
+
+```toml
+[similarity]
+min_score = 0.10      # drop connections scoring below this (0..1); links always stay
+max_neighbors = 8     # each note keeps at most this many of its strongest connections
+text_weight = 0.6     # how much shared wording counts (0..1)
+tag_weight = 0.4      # how much shared tags count (0..1)
+link_bonus = 0.3      # added when either note [[links]] to the other (0..1)
+```
+
+`memre similar <note>` shows each connection's score, which helps when
+choosing a cutoff.
 
 ## Development
 

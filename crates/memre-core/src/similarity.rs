@@ -11,22 +11,48 @@
 
 use crate::note::Note;
 use schemars::JsonSchema;
-use serde::Serialize;
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-#[derive(Debug, Clone, Copy)]
+/// Tuning for the graph; the `[similarity]` section of `config.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Params {
+    /// How much shared wording counts (0..1).
     pub text_weight: f32,
+    /// How much shared tags count (0..1).
     pub tag_weight: f32,
     /// Added (capped at 1.0) when the notes link to each other.
     pub link_bonus: f32,
+    /// Edges scoring below this are dropped (links always stay).
     pub min_score: f32,
+    /// Each note keeps at most this many of its strongest edges.
     pub max_neighbors: usize,
+}
+
+impl Params {
+    /// Reject values that can't be meant (a negative weight, a cutoff above 1).
+    pub fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("text_weight", self.text_weight),
+            ("tag_weight", self.tag_weight),
+            ("link_bonus", self.link_bonus),
+            ("min_score", self.min_score),
+        ] {
+            if !(0.0..=1.0).contains(&value) {
+                bail!("similarity.{name} must be between 0 and 1, not {value}");
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Self { text_weight: 0.6, tag_weight: 0.4, link_bonus: 0.3, min_score: 0.15, max_neighbors: 8 }
+        // min_score 0.10: measured on a realistic set of notes, lower cutoffs
+        // mostly add pairs that only share a broad tag (#recipe, #reference).
+        Self { text_weight: 0.6, tag_weight: 0.4, link_bonus: 0.3, min_score: 0.10, max_neighbors: 8 }
     }
 }
 
