@@ -147,6 +147,9 @@ fn main() -> Result<()> {
             for slug in r.rewritten {
                 println!("  updated links in {slug}");
             }
+            for (slug, reason) in &r.failed {
+                eprintln!("  couldn't update links in {slug}: {reason}");
+            }
         }
         Cmd::Index => {
             let vault = Vault::open(&dir, true)?;

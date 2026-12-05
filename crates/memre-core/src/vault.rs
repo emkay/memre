@@ -101,13 +101,17 @@ pub struct RenameReport {
     pub new_path: PathBuf,
     /// Slugs of notes whose `[[links]]` were rewritten.
     pub rewritten: Vec<String>,
+    /// Notes whose links couldn't be rewritten (slug, reason). The rename
+    /// itself still happened.
+    pub failed: Vec<(String, String)>,
 }
 
 pub struct Vault {
     root: PathBuf,
     notes: HashMap<String, Note>,
     path_ids: HashMap<PathBuf, String>,
-    /// slug or alias → id. Real slugs win over aliases.
+    /// Link key → id. A note's own filename beats another note's alias:
+    /// exact filename, then slugified filename, then aliases.
     slugs: HashMap<String, String>,
     search: SearchIndex,
     params: Params,
@@ -157,9 +161,14 @@ impl Vault {
             };
             let duplicate = vault.notes.contains_key(&note.id);
             if assign_ids && (!note.has_stable_id() || duplicate) {
-                note.set_id(new_id())?;
-                note.save()?;
-            } else if duplicate {
+                match with_new_id(&note) {
+                    Ok(saved) => note = saved,
+                    // Keep going: one unwritable file shouldn't stop the rest
+                    // loading. The note keeps its temporary `~slug` id.
+                    Err(e) => eprintln!("memre: couldn't give {} an id: {e:#}", path.display()),
+                }
+            }
+            if vault.notes.contains_key(&note.id) {
                 eprintln!("memre: {} reuses id {}; skipping", path.display(), note.id);
                 continue;
             }
@@ -196,6 +205,8 @@ impl Vault {
         Ok(())
     }
 
+    /// Rebuild the link-key map (see [`slugs`](Self::slugs) for precedence).
+    /// Each pass overwrites the one before, so later passes win.
     fn rebuild_slugs(&mut self) {
         *self.graph.get_mut().unwrap() = None;
         self.slugs.clear();
@@ -206,8 +217,8 @@ impl Vault {
         }
         for note in self.notes.values() {
             // Recipe files are often named like titles (`Chili Con Carne.cook`),
-            // so links resolve by the slugified name too.
-            self.slugs.entry(slugify(&note.slug)).or_insert_with(|| note.id.clone());
+            // and links are always slugified.
+            self.slugs.insert(slugify(&note.slug), note.id.clone());
         }
         for note in self.notes.values() {
             self.slugs.insert(note.slug.clone(), note.id.clone());
@@ -221,9 +232,21 @@ impl Vault {
         Ok(id)
     }
 
-    pub fn remove_path(&mut self, path: &Path) -> Result<()> {
-        self.forget_path(path);
-        self.finish()
+    /// Re-read a batch of changed (or deleted) files with a single index
+    /// commit. Files that can't be loaded are returned with the reason; the
+    /// rest of the batch still applies.
+    pub fn reload_paths<'a>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a Path>,
+    ) -> Result<Vec<(PathBuf, anyhow::Error)>> {
+        let mut failed = Vec::new();
+        for path in paths {
+            if let Err(e) = self.load_path(path) {
+                failed.push((path.to_path_buf(), e));
+            }
+        }
+        self.finish()?;
+        Ok(failed)
     }
 
     /// Read one file into the vault. The search index and slug map aren't
@@ -243,8 +266,7 @@ impl Vault {
         {
             if existing.path.exists() {
                 // A copy of another note (`cp a.md b.md`): give it its own id.
-                note.set_id(new_id())?;
-                note.save()?;
+                note = with_new_id(&note)?;
             } else {
                 // Same id at a new path: the file was renamed outside memre.
                 let old = existing.path.clone();
@@ -385,11 +407,6 @@ impl Vault {
         })
     }
 
-    pub fn set_params(&mut self, params: Params) {
-        self.params = params;
-        *self.graph.get_mut().unwrap() = None;
-    }
-
     /// The similarity graph over every note.
     pub fn graph(&self) -> Arc<Graph> {
         let mut cached = self.graph.lock().unwrap();
@@ -502,6 +519,11 @@ impl Vault {
 
     /// Rename a note to the slug of `new_title`, set its title, remember the
     /// old slug as an alias and rewrite `[[old-slug]]` links in other notes.
+    ///
+    /// Steps: plan the new name, write the renamed note, update the vault for
+    /// it, then rewrite links elsewhere. Once the note is renamed the vault is
+    /// always brought up to date; links that couldn't be rewritten are listed
+    /// in [`RenameReport::failed`] rather than aborting halfway.
     pub fn rename(&mut self, id: &str, new_title: &str) -> Result<RenameReport> {
         let Some(note) = self.notes.get(id) else { bail!("no note with id {id}") };
         if !note.has_stable_id() {
@@ -510,54 +532,73 @@ impl Vault {
         let mut note = Note::load(&note.path)?;
         let old_slug = note.slug.clone();
         let old_path = note.path.clone();
-        let target = slugify(new_title);
         // Links compare slugified names (a recipe file may be `Chili Con Carne.cook`).
         let old_key = slugify(&old_slug);
+        let target = slugify(new_title);
         let (new_slug, new_path) = if target == old_key {
             (old_slug.clone(), old_path.clone())
         } else {
             self.unused_path(&target, Some(id), note.kind)
         };
+        let moved = new_path != old_path;
 
+        // 1. Write the renamed note (with the old file's permissions).
         note.set_title(new_title)?;
         let mut aliases = note.frontmatter.aliases.clone();
-        if new_slug != old_slug && !aliases.contains(&old_slug) {
+        if moved && !aliases.contains(&old_slug) {
             aliases.push(old_slug.clone());
         }
         aliases.retain(|a| a != &new_slug);
         if aliases != note.frontmatter.aliases {
             note.set_aliases(aliases)?;
         }
-        note.path = new_path.clone();
-        // Written at the new name with the old file's permissions.
         fsutil::write_atomic_like(&new_path, note.to_file_string().as_bytes(), &old_path)?;
-        if new_path != old_path {
+        if moved {
             std::fs::remove_file(&old_path)?;
         }
 
+        // 2. The vault follows the note before anything else can fail.
+        self.forget_path(&old_path);
+        self.load_path(&new_path)?;
+
+        // 3. Point `[[old]]` links in other markdown notes at the new name.
         let mut rewritten = Vec::new();
-        if new_slug != old_slug {
-            // `[[wikilinks]]` only exist in markdown notes.
-            let others: Vec<PathBuf> = self
+        let mut failed = Vec::new();
+        if moved {
+            let others: Vec<(String, PathBuf)> = self
                 .notes
                 .values()
                 .filter(|n| n.id != id && n.kind == NoteKind::Markdown)
-                .map(|n| n.path.clone())
+                .map(|n| (n.slug.clone(), n.path.clone()))
                 .collect();
-            for path in others {
-                let text = fsutil::read_note(&path)?;
-                if let Some(updated) = rewrite_links(&text, &old_key, &new_slug) {
-                    fsutil::write_atomic(&path, updated.as_bytes())?;
-                    rewritten.push(path.file_stem().unwrap().to_string_lossy().into_owned());
-                    self.load_path(&path)?;
+            for (slug, path) in others {
+                match self.rewrite_links_in(&path, &old_key, &new_slug) {
+                    Ok(true) => rewritten.push(slug),
+                    Ok(false) => {}
+                    Err(e) => failed.push((slug, format!("{e:#}"))),
                 }
             }
         }
-        self.forget_path(&old_path);
-        self.load_path(&new_path)?;
         self.finish()?;
-        Ok(RenameReport { old_slug, new_slug, new_path, rewritten })
+        Ok(RenameReport { old_slug, new_slug, new_path, rewritten, failed })
     }
+
+    /// Rewrite links in one note and reload it. `Ok(false)` if it had none.
+    fn rewrite_links_in(&mut self, path: &Path, old_key: &str, new_slug: &str) -> Result<bool> {
+        let text = fsutil::read_note(path)?;
+        let Some(updated) = rewrite_links(&text, old_key, new_slug) else { return Ok(false) };
+        fsutil::write_atomic(path, updated.as_bytes())?;
+        self.load_path(path)?;
+        Ok(true)
+    }
+}
+
+/// `note` with a fresh id, saved to disk.
+fn with_new_id(note: &Note) -> Result<Note> {
+    let mut note = note.clone();
+    note.set_id(new_id())?;
+    note.save()?;
+    Ok(note)
 }
 
 /// Point `[[old-slug…]]` links in a note at `new_slug`, keeping fragments and
@@ -861,6 +902,88 @@ mod tests {
         assert_eq!(vault.len(), 1);
         assert!(vault.reload_path(&dir.join("fifo.md")).is_err());
         assert!(vault.reload_path(&dir.join("huge.md")).is_err());
+    }
+
+    /// Code review bug 3: a link that can't be rewritten no longer leaves the
+    /// vault pointing at the deleted file.
+    #[cfg(unix)]
+    #[test]
+    fn rename_finishes_even_if_a_link_rewrite_fails() {
+        let dir = temp_dir("rename-fail");
+        let mut vault = Vault::open(&dir, true).unwrap();
+        let target = vault.create("Old", &[], NoteKind::Markdown).unwrap().id.clone();
+        for name in ["good", "bad"] {
+            std::fs::write(dir.join(format!("{name}.md")), "See [[old]].\n").unwrap();
+            vault.reload_path(&dir.join(format!("{name}.md"))).unwrap();
+        }
+        // `bad.md` turns into a symlink after loading, so reading it fails.
+        std::fs::remove_file(dir.join("bad.md")).unwrap();
+        std::os::unix::fs::symlink(dir.join("good.md"), dir.join("bad.md")).unwrap();
+
+        let report = vault.rename(&target, "New").unwrap();
+        assert_eq!(report.rewritten, vec!["good"]);
+        assert_eq!(report.failed.len(), 1);
+        assert_eq!(report.failed[0].0, "bad");
+        // The vault follows the rename regardless.
+        let note = vault.get(&target).unwrap();
+        assert_eq!(note.path, dir.join("new.md"));
+        assert_eq!(vault.resolve("new").unwrap().id, target);
+        assert_eq!(vault.resolve("old").unwrap().id, target, "old name kept as alias");
+        assert!(std::fs::read_to_string(dir.join("good.md")).unwrap().contains("[[new|old]]"));
+    }
+
+    /// Code review bug 4: a note's own (slugified) filename beats another
+    /// note's alias.
+    #[test]
+    fn filename_beats_another_notes_alias() {
+        let dir = temp_dir("alias-vs-file");
+        std::fs::write(dir.join("x.md"), "---\nid: X\naliases: [tomato-sauce]\n---\n# X\n").unwrap();
+        std::fs::write(dir.join("Tomato Sauce.cook"), "---\nid: SAUCE\n---\nSimmer @tomatoes{}.\n").unwrap();
+        std::fs::write(dir.join("menu.md"), "---\nid: MENU\n---\n[[Tomato Sauce]]\n").unwrap();
+        let vault = Vault::open(&dir, false).unwrap();
+        assert_eq!(vault.resolve("tomato-sauce").unwrap().id, "SAUCE");
+        assert_eq!(vault.backlinks("SAUCE")[0].id, "MENU");
+        assert!(vault.backlinks("X").is_empty());
+    }
+
+    /// Code review bug 5: one note that can't be given an id doesn't stop
+    /// the vault opening.
+    #[cfg(unix)]
+    #[test]
+    fn unwritable_note_does_not_stop_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("readonly");
+        std::fs::write(dir.join("a.md"), "# A\n").unwrap();
+        std::fs::write(dir.join("b.md"), "# B\n").unwrap();
+        // A read-only folder: no temp file can be created for the id write.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = Vault::open(&dir, true);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let vault = result.unwrap();
+        assert_eq!(vault.len(), 2);
+        assert_eq!(vault.resolve("a").unwrap().id, "~a");
+    }
+
+    /// Watcher batches: one commit for many changes; failures don't block
+    /// the rest.
+    #[cfg(unix)]
+    #[test]
+    fn reload_paths_applies_a_batch() {
+        let dir = temp_dir("batch");
+        let mut vault = Vault::open(&dir, true).unwrap();
+        let gone = vault.create("Gone", &[], NoteKind::Markdown).unwrap().path.clone();
+        std::fs::remove_file(&gone).unwrap();
+        let new = dir.join("new.md");
+        std::fs::write(&new, "# New\n\nfresh words\n").unwrap();
+        let link = dir.join("link.md");
+        std::os::unix::fs::symlink(&new, &link).unwrap();
+
+        let failed = vault.reload_paths([gone.as_path(), new.as_path(), link.as_path()]).unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, link);
+        assert_eq!(vault.len(), 1);
+        assert!(vault.resolve("gone").is_none());
+        assert_eq!(vault.search("fresh", &[], 5).unwrap()[0].note.slug, "new");
     }
 
     #[test]

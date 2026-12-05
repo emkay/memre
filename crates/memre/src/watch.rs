@@ -34,21 +34,26 @@ pub fn spawn(vault: Arc<RwLock<Vault>>, changes: broadcast::Sender<String>) -> a
                 collect(more);
             }
 
-            let mut changed = Vec::new();
-            {
+            let changed: Vec<PathBuf> = {
                 let mut vault = vault.write().unwrap();
-                for path in &paths {
-                    if !vault.is_note_path(path) {
-                        continue;
+                let notes: Vec<PathBuf> = paths.into_iter().filter(|p| vault.is_note_path(p)).collect();
+                // One index commit for the whole batch (a `git pull` can touch hundreds).
+                match vault.reload_paths(notes.iter().map(PathBuf::as_path)) {
+                    Ok(failed) => {
+                        for (path, e) in &failed {
+                            eprintln!("memre: {}: {e:#}", path.display());
+                        }
+                        notes.into_iter().filter(|p| !failed.iter().any(|(f, _)| f == p)).collect()
                     }
-                    match vault.reload_path(path) {
-                        Ok(_) => changed.push(path.display().to_string()),
-                        Err(e) => eprintln!("memre: {e:#}"),
+                    Err(e) => {
+                        eprintln!("memre: {e:#}");
+                        Vec::new()
                     }
                 }
-            }
+            };
             if !changed.is_empty() {
-                let _ = changes.send(serde_json::json!({ "paths": changed }).to_string());
+                let paths: Vec<String> = changed.iter().map(|p| p.display().to_string()).collect();
+                let _ = changes.send(serde_json::json!({ "paths": paths }).to_string());
             }
         }
     })?;
